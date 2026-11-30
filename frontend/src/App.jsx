@@ -24,8 +24,400 @@ const apiFetch = (endpoint, options = {}) => {
   });
 };
 
+function PublicSchoolRegistration() {
+  const [form, setForm] = useState({
+    establishment_name: "",
+    responsible_full_name: "",
+    email: "",
+    phone: "",
+    address: "",
+    notes: "",
+  });
+
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
+  const [success, setSuccess] = useState(false);
+
+  const handleChange = (e) => {
+    setForm({
+      ...form,
+      [e.target.name]: e.target.value,
+    });
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+    setMessage("");
+    setSuccess(false);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/register-school`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(form),
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "Unable to submit your registration request."
+        );
+      }
+
+      setSuccess(true);
+      setMessage(
+        "Your registration request has been submitted successfully. Our team will review it and contact you by email."
+      );
+
+      setForm({
+        establishment_name: "",
+        responsible_full_name: "",
+        email: "",
+        phone: "",
+        address: "",
+        notes: "",
+      });
+    } catch (error) {
+      setMessage(error.message || "An error occurred.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "#faf7f2",
+        display: "flex",
+        justifyContent: "center",
+        alignItems: "center",
+        padding: "30px 16px",
+      }}
+    >
+      <div
+        style={{
+          width: "100%",
+          maxWidth: "650px",
+          background: "#ffffff",
+          padding: "35px",
+          borderRadius: "18px",
+          boxShadow: "0 8px 30px rgba(0,0,0,0.07)",
+        }}
+      >
+        <h1 style={{ color: "#c96825", marginBottom: "8px" }}>
+          NEXORA
+        </h1>
+
+        <h2>Register Your School</h2>
+
+        <p style={{ color: "#777", marginBottom: "25px" }}>
+          Submit your school information to request access to NEXORA.
+        </p>
+
+        {message && (
+          <div
+            style={{
+              padding: "12px",
+              borderRadius: "8px",
+              marginBottom: "20px",
+              background: success ? "#e8f5e9" : "#fdecea",
+              color: success ? "#256029" : "#b42318",
+            }}
+          >
+            {message}
+          </div>
+        )}
+
+        {!success && (
+          <form onSubmit={handleSubmit}>
+            <div className="form-field">
+              <label>School Name *</label>
+              <input
+                name="establishment_name"
+                value={form.establishment_name}
+                onChange={handleChange}
+                minLength="2"
+                maxLength="150"
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label>Responsible Person Full Name *</label>
+              <input
+                name="responsible_full_name"
+                value={form.responsible_full_name}
+                onChange={handleChange}
+                minLength="2"
+                maxLength="150"
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label>Professional Email *</label>
+              <input
+                type="email"
+                name="email"
+                value={form.email}
+                onChange={handleChange}
+                maxLength="150"
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label>Phone Number *</label>
+              <input
+                type="tel"
+                name="phone"
+                value={form.phone}
+                onChange={handleChange}
+                minLength="6"
+                maxLength="30"
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label>School Address</label>
+              <input
+                name="address"
+                value={form.address}
+                onChange={handleChange}
+                maxLength="255"
+              />
+            </div>
+
+            <div className="form-field">
+              <label>Additional Notes</label>
+              <textarea
+                name="notes"
+                value={form.notes}
+                onChange={handleChange}
+                rows="3"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="primary-btn"
+              disabled={loading}
+              style={{ width: "100%", marginTop: "15px" }}
+            >
+              {loading ? "Submitting..." : "Submit Registration"}
+            </button>
+          </form>
+        )}
+
+        <p style={{ textAlign: "center", marginTop: "22px" }}>
+          Already have an account?{" "}
+          <a href="/" style={{ color: "#c96825" }}>
+            Back to Login
+          </a>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function SetNewPasswordPage() {
+  const token = new URLSearchParams(window.location.search).get("token");
+
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
+  const [success, setSuccess] = useState(false);
+
+  const strength =
+    password.length >= 12 ? "Strong" :
+    password.length >= 8 ? "Medium" :
+    password.length > 0 ? "Weak" : "";
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setMessage("");
+
+    if (!token) {
+      setMessage("Invalid or missing activation link.");
+      return;
+    }
+
+    if (password.length < 8) {
+      setMessage("Password must contain at least 8 characters.");
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setMessage("Passwords do not match.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      const response = await fetch(`${API_URL}/set-new-password`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          token,
+          new_password: password,
+          confirm_password: confirmPassword,
+        }),
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "Unable to activate your account."
+        );
+      }
+
+      setSuccess(true);
+      setMessage(
+        "Your password has been created and your account is now active."
+      );
+    } catch (error) {
+      setMessage(error.message || "An error occurred.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div style={{
+      minHeight: "100vh",
+      background: "#faf7f2",
+      display: "flex",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: "25px"
+    }}>
+      <div style={{
+        width: "100%",
+        maxWidth: "480px",
+        background: "#fff",
+        padding: "35px",
+        borderRadius: "18px",
+        boxShadow: "0 8px 30px rgba(0,0,0,0.07)"
+      }}>
+        <h1 style={{ color: "#c96825" }}>NEXORA</h1>
+        <h2>Create Your Password</h2>
+        <p style={{ color: "#777" }}>
+          Set a secure password to activate your school administrator account.
+        </p>
+
+        {message && (
+          <div style={{
+            padding: "12px",
+            borderRadius: "8px",
+            margin: "18px 0",
+            background: success ? "#e8f5e9" : "#fdecea",
+            color: success ? "#256029" : "#b42318"
+          }}>
+            {message}
+          </div>
+        )}
+
+        {!success && (
+          <form onSubmit={handleSubmit}>
+            <div className="form-field">
+              <label>New Password *</label>
+              <input
+                type={showPassword ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                minLength="8"
+                maxLength="72"
+                required
+              />
+              {strength && (
+                <small>Password strength: {strength}</small>
+              )}
+            </div>
+
+            <div className="form-field">
+              <label>Confirm Password *</label>
+              <input
+                type={showPassword ? "text" : "password"}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                maxLength="72"
+                required
+              />
+            </div>
+
+            <label style={{ display: "flex", gap: "8px", margin: "12px 0" }}>
+              <input
+                type="checkbox"
+                checked={showPassword}
+                onChange={(e) => setShowPassword(e.target.checked)}
+              />
+              Show password
+            </label>
+
+            <button
+              type="submit"
+              className="primary-btn"
+              disabled={loading || !token}
+              style={{ width: "100%", marginTop: "12px" }}
+            >
+              {loading ? "Activating..." : "Activate Account"}
+            </button>
+          </form>
+        )}
+
+        {success && (
+          <button
+            className="primary-btn"
+            onClick={() => window.location.href = "/"}
+            style={{ width: "100%", marginTop: "15px" }}
+          >
+            Go to Login
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 
 function App() {
+ const [publicView, setPublicView] = useState(() => {
+  const path = window.location.pathname;
+
+  if (path === "/register-school") {
+    return "register";
+  }
+
+  if (path === "/set-new-password") {
+    return "set-password";
+  }
+
+  return null;
+});
+const [registrationRequests, setRegistrationRequests] = useState([]);
+const [requestsLoading, setRequestsLoading] = useState(false);
+const [requestError, setRequestError] = useState("");
+const [rejectionReason, setRejectionReason] = useState("");
+const [selectedRequestId, setSelectedRequestId] = useState(null);
   const [activeMenu, setActiveMenu] = useState("Dashboard");
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -118,6 +510,7 @@ const handleLogout = () => {
   setLoginPassword("");
   setLoginError("");
 };
+
 
 useEffect(() => {
   const loadCurrentUser = async () => {
@@ -324,8 +717,10 @@ const [gradeForm, setGradeForm] = useState(emptyGradeForm);
   const [subjectForm, setSubjectForm] = useState(emptySubjectForm);
 
   
+
 const allMenuItems = [
   { name: "Dashboard", icon: "⌂" },
+  { name: "Demandes d'inscription", icon: "📩" },
   { name: "Students", icon: "♙" },
   { name: "Teachers", icon: "♧" },
   { name: "Classes", icon: "▤" },
@@ -339,9 +734,12 @@ const allMenuItems = [
   { name: "Fees & Payments", icon: "$" },
 ];
 
+
 const roleMenuAccess = {
   super_admin: [
-    "Dashboard", "Students", "Teachers", "Classes",
+    "Dashboard",
+    "Demandes d'inscription",
+    "Students", "Teachers", "Classes",
     "Subjects", "Grades", "Attendance", "Schedules",
     "Homeworks", "Assessments", "Calendar", "Fees & Payments",
   ],
@@ -1150,6 +1548,158 @@ useEffect(() => {
   if (activeMenu === "Calendar") {
     fetchCalendar();
   }
+
+
+const fetchRegistrationRequests = async () => {
+  setRequestsLoading(true);
+  setRequestError("");
+
+  try {
+    const token = localStorage.getItem("nexora_token");
+
+    const response = await fetch(
+      `${API_URL}/super-admin/registration-requests`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    const data = await response.json().catch(() => []);
+
+    if (!response.ok) {
+      throw new Error(
+        typeof data.detail === "string"
+          ? data.detail
+          : "Could not load registration requests."
+      );
+    }
+
+    setRegistrationRequests(data);
+  } catch (error) {
+    setRequestError(error.message);
+  } finally {
+    setRequestsLoading(false);
+  }
+};
+
+useEffect(() => {
+  if (
+    !isAuthenticated ||
+    currentUser?.role !== "super_admin" ||
+    activeMenu !== "Demandes d'inscription"
+  ) {
+    return;
+  }
+
+  fetchRegistrationRequests();
+}, [isAuthenticated, currentUser, activeMenu]);
+
+
+const handleAcceptRegistration = async (requestId) => {
+  const confirmed = window.confirm(
+    "Are you sure you want to accept this school registration?"
+  );
+
+  if (!confirmed) return;
+
+  try {
+    const token = localStorage.getItem("nexora_token");
+
+    const response = await fetch(
+      `${API_URL}/super-admin/registration-requests/${requestId}/accept`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      throw new Error(
+        typeof data.detail === "string"
+          ? data.detail
+          : "Could not accept this request."
+      );
+    }
+
+    setRegistrationRequests((previous) =>
+      previous.map((request) =>
+        request.id === requestId
+          ? { ...request, status: "accepted" }
+          : request
+      )
+    );
+
+    window.alert(
+      data.email_sent
+        ? "Request accepted. Activation email sent."
+        : "Request accepted, but the activation email was not sent."
+    );
+  } catch (error) {
+    window.alert(error.message);
+  }
+};
+
+const handleRejectRegistration = async () => {
+  if (!selectedRequestId) return;
+
+  try {
+    const token = localStorage.getItem("nexora_token");
+
+    const response = await fetch(
+      `${API_URL}/super-admin/registration-requests/${selectedRequestId}/reject`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          reason: rejectionReason,
+        }),
+      }
+    );
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      throw new Error(
+        typeof data.detail === "string"
+          ? data.detail
+          : "Could not reject this request."
+      );
+    }
+
+    setRegistrationRequests((previous) =>
+      previous.map((request) =>
+        request.id === selectedRequestId
+          ? {
+              ...request,
+              status: "rejected",
+              rejection_reason: rejectionReason || null,
+            }
+          : request
+      )
+    );
+
+    setSelectedRequestId(null);
+    setRejectionReason("");
+
+    window.alert(
+      data.email_sent
+        ? "Request rejected. Notification email sent."
+        : "Request rejected, but notification email was not sent."
+    );
+  } catch (error) {
+    window.alert(error.message);
+  }
+};
+
 }, [activeMenu]);
 
 // DASHBOARD STATISTICS (calculated outside useEffect)
@@ -2016,6 +2566,13 @@ const subject = subjects.find(
 const paidPayments = payments.filter(
   (payment) => payment.status === "paid"
 ).length;
+if (publicView === "register") {
+  return <PublicSchoolRegistration />;
+}
+
+if (publicView === "set-password") {
+  return <SetNewPasswordPage />;
+}
 
 if (authChecking) {
   return (
@@ -6426,8 +6983,189 @@ if (!isAuthenticated) {
   </div>
 )}
 
+{/* SCHOOL REGISTRATION REQUESTS */}
+{activeMenu === "Demandes d'inscription" && (
+  <section className="panel" style={{ padding: "25px" }}>
+    <div className="panel-header">
+      <div>
+        <h3>School Registration Requests</h3>
+        <p>Review and manage new school registration applications.</p>
+      </div>
+
+    
+<button
+  className="primary-btn"
+  onClick={fetchRegistrationRequests}
+>
+  Refresh
+</button>
+
+    </div>
+
+    {requestError && (
+      <p style={{ color: "#b42318", marginTop: "15px" }}>
+        {requestError}
+      </p>
+    )}
+
+    {requestsLoading ? (
+      <p style={{ padding: "25px", color: "#888" }}>
+        Loading registration requests...
+      </p>
+    ) : registrationRequests.length === 0 ? (
+      <p style={{ padding: "25px", color: "#888" }}>
+        No registration requests found.
+      </p>
+    ) : (
+      <div style={{ overflowX: "auto", marginTop: "20px" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <thead>
+            <tr style={{ textAlign: "left", background: "#fff5eb" }}>
+              <th style={{ padding: "13px" }}>School</th>
+              <th style={{ padding: "13px" }}>Responsible Person</th>
+              <th style={{ padding: "13px" }}>Email</th>
+              <th style={{ padding: "13px" }}>Phone</th>
+              <th style={{ padding: "13px" }}>Status</th>
+              <th style={{ padding: "13px" }}>Actions</th>
+            </tr>
+          </thead>
+
+          <tbody>
+            {registrationRequests.map((request) => (
+              <tr key={request.id} style={{ borderBottom: "1px solid #eee" }}>
+                <td style={{ padding: "13px" }}>
+                  <strong>{request.establishment_name}</strong>
+                  {request.address && (
+                    <p style={{ fontSize: "12px", color: "#888" }}>
+                      {request.address}
+                    </p>
+                  )}
+                </td>
+
+                <td style={{ padding: "13px" }}>
+                  {request.responsible_full_name}
+                </td>
+
+                <td style={{ padding: "13px" }}>{request.email}</td>
+
+                <td style={{ padding: "13px" }}>{request.phone}</td>
+
+                <td style={{ padding: "13px" }}>
+                  <span
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: "20px",
+                      fontSize: "12px",
+                      fontWeight: "600",
+                      background:
+                        request.status === "accepted"
+                          ? "#e8f5e9"
+                          : request.status === "rejected"
+                          ? "#fdecea"
+                          : "#fff2e0",
+                      color:
+                        request.status === "accepted"
+                          ? "#287d46"
+                          : request.status === "rejected"
+                          ? "#b42318"
+                          : "#c96825",
+                    }}
+                  >
+                    {request.status}
+                  </span>
+                </td>
+
+                <td style={{ padding: "13px" }}>
+                  {request.status === "pending" ? (
+                    <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                      <button
+                        className="primary-btn"
+                        onClick={() => handleAcceptRegistration(request.id)}
+                      >
+                        Accept
+                      </button>
+
+                      <button
+                        onClick={() => {
+                          setSelectedRequestId(request.id);
+                          setRejectionReason("");
+                        }}
+                        style={{
+                          padding: "9px 13px",
+                          border: "1px solid #e4772e",
+                          color: "#c96825",
+                          background: "#fff",
+                          borderRadius: "8px",
+                          cursor: "pointer",
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : (
+                    <span style={{ color: "#888", fontSize: "12px" }}>
+                      Reviewed
+                    </span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+
+    {selectedRequestId !== null && (
+      <div
+        style={{
+          marginTop: "25px",
+          padding: "20px",
+          background: "#fff8f2",
+          border: "1px solid #f2d5bd",
+          borderRadius: "12px",
+        }}
+      >
+        <h3>Reject Registration Request</h3>
+
+        <p style={{ color: "#777", fontSize: "13px" }}>
+          You can provide an optional reason for rejecting this request.
+        </p>
+
+        <textarea
+          value={rejectionReason}
+          onChange={(e) => setRejectionReason(e.target.value)}
+          placeholder="Rejection reason (optional)"
+          maxLength={1000}
+          rows={3}
+          style={{ width: "100%", margin: "12px 0" }}
+        />
+
+        <div style={{ display: "flex", gap: "10px" }}>
+          <button
+            className="primary-btn"
+            onClick={handleRejectRegistration}
+          >
+            Confirm Rejection
+          </button>
+
+          <button
+            onClick={() => {
+              setSelectedRequestId(null);
+              setRejectionReason("");
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    )}
+  </section>
+)}
+
+
                       {/* OTHER MODULES */}
                       {activeMenu !== "Dashboard" &&
+                      activeMenu !== "Demandes d'inscription" &&
                         activeMenu !== "Students" &&
                         activeMenu !== "Teachers" &&
                         activeMenu !== "Classes" &&

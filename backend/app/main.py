@@ -5,7 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from sqlalchemy.orm import Session
-from datetime import datetime
+import os
+from datetime import datetime, timedelta, timezone
+import secrets
+import html
 
 from app.database import engine, Base, get_db
 from app import models  # Import tous les modèles pour enregistrer les tables
@@ -24,13 +27,17 @@ FeeResponse,PaymentCreate,
 PaymentResponse,LoginRequest,TokenResponse,ParentStudentCreate,
 ParentStudentResponse,
     HomeworkCreate, HomeworkResponse,
-    AssessmentCreate, AssessmentResponse,
+    AssessmentCreate, AssessmentResponse,RegistrationRequestCreate,
+RegistrationRequestResponse,
+RegistrationReject,
+PasswordSetupRequest,
 )
 from app.security import (
     hash_password,
     verify_password,
     create_access_token,
-    decode_access_token,
+    decode_access_token,generate_password_setup_token,
+hash_password_setup_token,
 )
 from app.models import (
     Establishment,
@@ -42,8 +49,11 @@ from app.models import (
     Parent,
     ParentStudent,
     Grade,Attendance,Schedule,Fee,Payment,
-    Homework, Assessment,
+    Homework, Assessment,RegistrationRequest,
+PasswordSetupToken,
 )
+from app.services.email_service import send_email
+
 def validate_schedule_conflict(
     db: Session,
     class_id: int,
@@ -1381,6 +1391,7 @@ def delete_student(
 # =========================
 
 
+
 # =========================
 # POST - CREATE TEACHER
 # =========================
@@ -1392,31 +1403,24 @@ def create_teacher(
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
-
-    if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
-
-    current_role = payload.get("role")
+    role = payload.get("role")
     current_establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
+    if role not in ["admin", "super_admin"]:
         raise HTTPException(
             status_code=403,
             detail="You are not allowed to create teachers."
         )
 
-    if current_role == "admin":
-        if teacher.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+    establishment_id = teacher.establishment_id
 
+    # Admin can only create teachers in their own school
+    if role == "admin" and establishment_id != current_establishment_id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    # Verify establishment exists
     establishment = db.query(Establishment).filter(
-        Establishment.id == teacher.establishment_id
+        Establishment.id == establishment_id
     ).first()
 
     if establishment is None:
@@ -1426,24 +1430,23 @@ def create_teacher(
         )
 
     new_teacher = Teacher(
-        establishment_id=teacher.establishment_id,
-        first_name=teacher.first_name,
-        last_name=teacher.last_name,
-        email=teacher.email
+        establishment_id=establishment_id,
+        first_name=teacher.first_name.strip(),
+        last_name=teacher.last_name.strip(),
+        email=str(teacher.email).strip().lower()
     )
 
     db.add(new_teacher)
 
     try:
         db.commit()
+        db.refresh(new_teacher)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             status_code=409,
             detail="Unable to create teacher. Check for duplicate data."
         )
-
-    db.refresh(new_teacher)
 
     return new_teacher
 
@@ -1453,42 +1456,72 @@ def create_teacher(
 # =========================
 
 @app.get("/teachers", response_model=list[TeacherResponse])
-def get_teachers(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_teachers(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
+    if role not in [
+        "admin", "super_admin", "parent", "student", "teacher"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     query = db.query(Teacher)
 
-    if role == "admin":
-        query = query.filter(Teacher.establishment_id == payload.get("establishment_id"))
+    # Super Admin: all schools
+    if role == "super_admin":
+        pass
+
+    # Admin: own school only
+    elif role == "admin":
+        query = query.filter(
+            Teacher.establishment_id == payload.get("establishment_id")
+        )
+
+    # Teacher: own profile only
     elif role == "teacher":
         current_teacher = get_current_teacher(payload, db)
-        query = query.filter(Teacher.id == current_teacher.id)
+
+        query = query.filter(
+            Teacher.id == current_teacher.id,
+            Teacher.establishment_id == current_teacher.establishment_id
+        )
+
+    # Parent: teachers of their children's classes
     elif role == "parent":
         parent_user = get_current_parent(payload, db)
+
         query = query.join(
-            Schedule, Schedule.teacher_id == Teacher.id
+            Schedule,
+            Schedule.teacher_id == Teacher.id
         ).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
         ).join(
-            Student, Student.class_id == SchoolClass.id
+            Student,
+            Student.class_id == SchoolClass.id
         ).join(
-            ParentStudent, ParentStudent.student_id == Student.id
+            ParentStudent,
+            ParentStudent.student_id == Student.id
         ).filter(
             ParentStudent.parent_id == parent_user.parent_id,
             Student.establishment_id == parent_user.establishment_id,
             Teacher.establishment_id == parent_user.establishment_id,
             SchoolClass.establishment_id == parent_user.establishment_id
         )
+
+    # Student: teachers of their own class
     elif role == "student":
         current_student = get_current_student(payload, db)
+
         if current_student.class_id is None:
             return []
+
         query = query.join(
-            Schedule, Schedule.teacher_id == Teacher.id
+            Schedule,
+            Schedule.teacher_id == Teacher.id
         ).filter(
             Schedule.class_id == current_student.class_id,
             Teacher.establishment_id == current_student.establishment_id
@@ -1496,45 +1529,103 @@ def get_teachers(token: str = Depends(security), db: Session = Depends(get_db)):
 
     return query.distinct().all()
 
+
+# =========================
+# GET - TEACHER BY ID
+# =========================
+
 @app.get("/teachers/{teacher_id}", response_model=TeacherResponse)
-def get_teacher(teacher_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_teacher(
+    teacher_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
-    if payload is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired token.")
     role = payload.get("role")
-    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
+
+    if role not in [
+        "admin", "super_admin", "parent", "student", "teacher"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
-    query = db.query(Teacher).filter(Teacher.id == teacher_id)
-    if role == "admin":
-        query = query.filter(Teacher.establishment_id == payload.get("establishment_id"))
+
+    query = db.query(Teacher).filter(
+        Teacher.id == teacher_id
+    )
+
+    # Super Admin: any school
+    if role == "super_admin":
+        pass
+
+    # Admin: own school only
+    elif role == "admin":
+        query = query.filter(
+            Teacher.establishment_id == payload.get("establishment_id")
+        )
+
+    # Teacher: own profile only
     elif role == "teacher":
         current_teacher = get_current_teacher(payload, db)
-        query = query.filter(Teacher.id == current_teacher.id)
-    elif role == "parent":
-        current_user = get_current_parent(payload, db)
-        query = query.join(
-            Schedule, Schedule.teacher_id == Teacher.id
-        ).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
-        ).join(
-            Student, Student.class_id == SchoolClass.id
-        ).join(
-            ParentStudent, ParentStudent.student_id == Student.id
-        ).filter(
-            ParentStudent.parent_id == current_user.parent_id,
-            Student.establishment_id == current_user.establishment_id,
-            Teacher.establishment_id == current_user.establishment_id,
-            SchoolClass.establishment_id == current_user.establishment_id
+
+        query = query.filter(
+            Teacher.id == current_teacher.id,
+            Teacher.establishment_id == current_teacher.establishment_id
         )
+
+    # Parent: teachers of their children's classes
+    elif role == "parent":
+        parent_user = get_current_parent(payload, db)
+
+        query = query.join(
+            Schedule,
+            Schedule.teacher_id == Teacher.id
+        ).join(
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
+        ).join(
+            Student,
+            Student.class_id == SchoolClass.id
+        ).join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent_user.parent_id,
+            Student.establishment_id == parent_user.establishment_id,
+            Teacher.establishment_id == parent_user.establishment_id,
+            SchoolClass.establishment_id == parent_user.establishment_id
+        )
+
+    # Student: teachers of their own class
     elif role == "student":
         current_student = get_current_student(payload, db)
+
         if current_student.class_id is None:
-            raise HTTPException(status_code=404, detail="Teacher not found.")
-        query = query.join(Schedule, Schedule.teacher_id == Teacher.id).filter(Schedule.class_id == current_student.class_id, Teacher.establishment_id == current_student.establishment_id)
+            raise HTTPException(
+                status_code=404,
+                detail="Teacher not found."
+            )
+
+        query = query.join(
+            Schedule,
+            Schedule.teacher_id == Teacher.id
+        ).filter(
+            Schedule.class_id == current_student.class_id,
+            Teacher.establishment_id == current_student.establishment_id
+        )
+
     teacher = query.first()
+
     if teacher is None:
-        raise HTTPException(status_code=404, detail="Teacher not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Teacher not found."
+        )
+
     return teacher
+
+
+# =========================
+# PUT - UPDATE TEACHER
+# =========================
 
 @app.put("/teachers/{teacher_id}", response_model=TeacherResponse)
 def update_teacher(
@@ -1545,50 +1636,46 @@ def update_teacher(
 ):
     payload = get_authenticated_payload(token, db)
 
-    if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
-
-    current_role = payload.get("role")
+    role = payload.get("role")
     current_establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
+    if role not in ["admin", "super_admin"]:
         raise HTTPException(
             status_code=403,
             detail="You are not allowed to update teachers."
         )
 
-    teacher = db.query(Teacher).filter(
+    query = db.query(Teacher).filter(
         Teacher.id == teacher_id
-    ).first()
+    )
 
-    if teacher is None:
+    if role == "admin":
+        query = query.filter(
+            Teacher.establishment_id == current_establishment_id
+        )
+
+    existing_teacher = query.first()
+
+    if existing_teacher is None:
         raise HTTPException(
             status_code=404,
             detail="Teacher not found."
         )
 
-    if current_role == "admin":
-        if teacher.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
-
-    if teacher_data.establishment_id != teacher.establishment_id:
+    # Prevent moving teachers between schools
+    if teacher_data.establishment_id != existing_teacher.establishment_id:
         raise HTTPException(
             status_code=403,
             detail="You cannot move teachers to another establishment."
         )
 
-    teacher.first_name = teacher_data.first_name
-    teacher.last_name = teacher_data.last_name
-    teacher.email = teacher_data.email
+    existing_teacher.first_name = teacher_data.first_name.strip()
+    existing_teacher.last_name = teacher_data.last_name.strip()
+    existing_teacher.email = str(teacher_data.email).strip().lower()
 
     try:
         db.commit()
+        db.refresh(existing_teacher)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
@@ -1596,9 +1683,7 @@ def update_teacher(
             detail="Unable to update teacher. Check for duplicate data."
         )
 
-    db.refresh(teacher)
-
-    return teacher
+    return existing_teacher
 
 
 # =========================
@@ -1612,37 +1697,30 @@ def delete_teacher(
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
+    role = payload.get("role")
 
-    if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
-
-    current_role = payload.get("role")
-
-    if current_role not in ["admin", "super_admin"]:
+    if role not in ["admin", "super_admin"]:
         raise HTTPException(
             status_code=403,
             detail="You are not allowed to delete teachers."
         )
 
-    teacher = db.query(Teacher).filter(
+    query = db.query(Teacher).filter(
         Teacher.id == teacher_id
-    ).first()
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Teacher.establishment_id == payload.get("establishment_id")
+        )
+
+    teacher = query.first()
 
     if teacher is None:
         raise HTTPException(
             status_code=404,
             detail="Teacher not found."
         )
-
-    if current_role == "admin":
-        if teacher.establishment_id != payload.get("establishment_id"):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
 
     db.delete(teacher)
 
@@ -1660,10 +1738,10 @@ def delete_teacher(
     }
 
 
-# =========================
-# POST - CREATE CLASS
-# =========================
 
+# ============================================================
+# CLASSES MODULE
+# ============================================================
 
 # =========================
 # POST - CREATE CLASS
@@ -1678,40 +1756,27 @@ def create_class(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
-    current_establishment_id = payload.get("establishment_id")
+    role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to create classes."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to create classes.")
 
-    if current_role == "admin":
-        if school_class.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="You cannot create classes for another establishment."
-            )
+    if role == "admin" and school_class.establishment_id != establishment_id:
+        raise HTTPException(status_code=403, detail="You cannot create classes for another establishment.")
 
     establishment = db.query(Establishment).filter(
         Establishment.id == school_class.establishment_id
     ).first()
 
     if establishment is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Establishment not found."
-        )
+        raise HTTPException(status_code=404, detail="Establishment not found.")
 
     new_class = SchoolClass(
         establishment_id=school_class.establishment_id,
-        name=school_class.name,
+        name=school_class.name.strip(),
         academic_year=school_class.academic_year
     )
 
@@ -1719,14 +1784,10 @@ def create_class(
 
     try:
         db.commit()
+        db.refresh(new_class)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Unable to create class. Check for duplicate data."
-        )
-
-    db.refresh(new_class)
+        raise HTTPException(status_code=409, detail="Unable to create class. Check for duplicate data.")
 
     return new_class
 
@@ -1736,33 +1797,45 @@ def create_class(
 # =========================
 
 @app.get("/classes", response_model=list[SchoolClassResponse])
-def get_classes(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_classes(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
     if role == "student":
-        current_student = get_current_student(payload, db)
-        if current_student.class_id is None:
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
             return []
+
         return db.query(SchoolClass).filter(
-            SchoolClass.id == current_student.class_id,
-            SchoolClass.establishment_id == current_student.establishment_id
+            SchoolClass.id == student.class_id,
+            SchoolClass.establishment_id == student.establishment_id
         ).all()
 
     if role == "parent":
-        parent_user = get_current_parent(payload, db)
+        parent = get_current_parent(payload, db)
+
         return db.query(SchoolClass).join(
             Student, Student.class_id == SchoolClass.id
         ).join(
             ParentStudent, ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent_user.parent_id,
-            Student.establishment_id == parent_user.establishment_id,
-            SchoolClass.establishment_id == parent_user.establishment_id
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id
         ).distinct().all()
 
     if role == "teacher":
         teacher = get_current_teacher(payload, db)
+
         return db.query(SchoolClass).join(
             Schedule, Schedule.class_id == SchoolClass.id
         ).filter(
@@ -1774,50 +1847,89 @@ def get_classes(token: str = Depends(security), db: Session = Depends(get_db)):
         raise HTTPException(status_code=403, detail="Access denied.")
 
     query = db.query(SchoolClass)
+
     if role == "admin":
-        query = query.filter(SchoolClass.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            SchoolClass.establishment_id == establishment_id
+        )
+
     return query.all()
 
+
+# =========================
+# GET - CLASS BY ID
+# =========================
+
 @app.get("/classes/{class_id}", response_model=SchoolClassResponse)
-def get_class(class_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_class(
+    class_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
-    query = db.query(SchoolClass).filter(SchoolClass.id == class_id)
+
+    query = db.query(SchoolClass).filter(
+        SchoolClass.id == class_id
+    )
 
     if role == "student":
-        current_student = get_current_student(payload, db)
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
+            raise HTTPException(status_code=404, detail="Class not found.")
+
         query = query.filter(
-            SchoolClass.id == current_student.class_id,
-            SchoolClass.establishment_id == current_student.establishment_id
+            SchoolClass.id == student.class_id,
+            SchoolClass.establishment_id == student.establishment_id
         )
+
     elif role == "parent":
-        parent_user = get_current_parent(payload, db)
+        parent = get_current_parent(payload, db)
+
         query = query.join(
             Student, Student.class_id == SchoolClass.id
         ).join(
             ParentStudent, ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent_user.parent_id,
-            Student.establishment_id == parent_user.establishment_id,
-            SchoolClass.establishment_id == parent_user.establishment_id
-        ).distinct()
-    elif role == "admin":
-        query = query.filter(SchoolClass.establishment_id == payload.get("establishment_id"))
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id
+        )
+
     elif role == "teacher":
         teacher = get_current_teacher(payload, db)
+
         query = query.join(
             Schedule, Schedule.class_id == SchoolClass.id
         ).filter(
             Schedule.teacher_id == teacher.id,
             SchoolClass.establishment_id == teacher.establishment_id
-        ).distinct()
+        )
+
+    elif role == "admin":
+        query = query.filter(
+            SchoolClass.establishment_id == payload.get("establishment_id")
+        )
+
     elif role != "super_admin":
         raise HTTPException(status_code=403, detail="Access denied.")
 
     school_class = query.first()
+
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
+
     return school_class
+
+
+# =========================
+# PUT - UPDATE CLASS
+# =========================
 
 @app.put("/classes/{class_id}", response_model=SchoolClassResponse)
 def update_class(
@@ -1829,36 +1941,27 @@ def update_class(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
-    current_establishment_id = payload.get("establishment_id")
+    role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to update classes."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to update classes.")
 
-    school_class = db.query(SchoolClass).filter(
+    query = db.query(SchoolClass).filter(
         SchoolClass.id == class_id
-    ).first()
+    )
+
+    if role == "admin":
+        query = query.filter(
+            SchoolClass.establishment_id == establishment_id
+        )
+
+    school_class = query.first()
 
     if school_class is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Class not found."
-        )
-
-    if current_role == "admin":
-        if school_class.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+        raise HTTPException(status_code=404, detail="Class not found.")
 
     if class_data.establishment_id != school_class.establishment_id:
         raise HTTPException(
@@ -1866,19 +1969,15 @@ def update_class(
             detail="You cannot move classes to another establishment."
         )
 
-    school_class.name = class_data.name
+    school_class.name = class_data.name.strip()
     school_class.academic_year = class_data.academic_year
 
     try:
         db.commit()
+        db.refresh(school_class)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Unable to update class. Check for duplicate data."
-        )
-
-    db.refresh(school_class)
+        raise HTTPException(status_code=409, detail="Unable to update class. Check for duplicate data.")
 
     return school_class
 
@@ -1896,35 +1995,26 @@ def delete_class(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
+    role = payload.get("role")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to delete classes."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to delete classes.")
 
-    school_class = db.query(SchoolClass).filter(
+    query = db.query(SchoolClass).filter(
         SchoolClass.id == class_id
-    ).first()
+    )
+
+    if role == "admin":
+        query = query.filter(
+            SchoolClass.establishment_id == payload.get("establishment_id")
+        )
+
+    school_class = query.first()
 
     if school_class is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Class not found."
-        )
-
-    if current_role == "admin":
-        if school_class.establishment_id != payload.get("establishment_id"):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+        raise HTTPException(status_code=404, detail="Class not found.")
 
     db.delete(school_class)
 
@@ -1937,14 +2027,12 @@ def delete_class(
             detail="Unable to delete class because it is linked to other data."
         )
 
-    return {
-        "message": "Class deleted successfully."
-    }
+    return {"message": "Class deleted successfully."}
 
-# =========================
-# POST - CREATE SUBJECT
-# =========================
 
+# ============================================================
+# SUBJECTS MODULE
+# ============================================================
 
 # =========================
 # POST - CREATE SUBJECT
@@ -1959,54 +2047,37 @@ def create_subject(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
-    current_establishment_id = payload.get("establishment_id")
+    role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to create subjects."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to create subjects.")
 
-    if current_role == "admin":
-        if subject.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+    if role == "admin" and subject.establishment_id != establishment_id:
+        raise HTTPException(status_code=403, detail="You cannot create subjects for another establishment.")
 
     establishment = db.query(Establishment).filter(
         Establishment.id == subject.establishment_id
     ).first()
 
     if establishment is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Establishment not found."
-        )
+        raise HTTPException(status_code=404, detail="Establishment not found.")
 
     new_subject = Subject(
         establishment_id=subject.establishment_id,
-        name=subject.name
+        name=subject.name.strip()
     )
 
     db.add(new_subject)
 
     try:
         db.commit()
+        db.refresh(new_subject)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Unable to create subject. Check for duplicate data."
-        )
-
-    db.refresh(new_subject)
+        raise HTTPException(status_code=409, detail="Unable to create subject. Check for duplicate data.")
 
     return new_subject
 
@@ -2016,98 +2087,165 @@ def create_subject(
 # =========================
 
 @app.get("/subjects", response_model=list[SubjectResponse])
-def get_subjects(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_subjects(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
     if role == "student":
-        current_student = get_current_student(payload, db)
-        if current_student.class_id is None:
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
             return []
+
         return db.query(Subject).join(
             Schedule, Schedule.subject_id == Subject.id
+        ).join(
+            SchoolClass, SchoolClass.id == Schedule.class_id
         ).filter(
-            Schedule.class_id == current_student.class_id,
-            Subject.establishment_id == current_student.establishment_id
+            Schedule.class_id == student.class_id,
+            Subject.establishment_id == student.establishment_id,
+            SchoolClass.establishment_id == student.establishment_id
         ).distinct().all()
 
     if role == "parent":
-        parent_user = get_current_parent(payload, db)
+        parent = get_current_parent(payload, db)
+
         return db.query(Subject).join(
             Schedule, Schedule.subject_id == Subject.id
         ).join(
-            Student, Student.class_id == Schedule.class_id
+            SchoolClass, SchoolClass.id == Schedule.class_id
+        ).join(
+            Student, Student.class_id == SchoolClass.id
         ).join(
             ParentStudent, ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent_user.parent_id,
-            Student.establishment_id == parent_user.establishment_id,
-            Subject.establishment_id == parent_user.establishment_id
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id,
+            Subject.establishment_id == parent.establishment_id
         ).distinct().all()
 
     if role == "teacher":
         teacher = get_current_teacher(payload, db)
+
         return db.query(Subject).join(
             Schedule, Schedule.subject_id == Subject.id
+        ).join(
+            SchoolClass, SchoolClass.id == Schedule.class_id
         ).filter(
             Schedule.teacher_id == teacher.id,
-            Subject.establishment_id == teacher.establishment_id
+            Subject.establishment_id == teacher.establishment_id,
+            SchoolClass.establishment_id == teacher.establishment_id
         ).distinct().all()
 
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     query = db.query(Subject)
+
     if role == "admin":
-        query = query.filter(Subject.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Subject.establishment_id == establishment_id
+        )
+
     return query.all()
 
+
+# =========================
+# GET - SUBJECT BY ID
+# =========================
+
 @app.get("/subjects/{subject_id}", response_model=SubjectResponse)
-def get_subject(subject_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_subject(
+    subject_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
-    query = db.query(Subject).filter(Subject.id == subject_id)
+
+    query = db.query(Subject).filter(
+        Subject.id == subject_id
+    )
 
     if role == "student":
-        current_student = get_current_student(payload, db)
-        if current_student.class_id is None:
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
             raise HTTPException(status_code=404, detail="Subject not found.")
-        query = query.join(
-            Schedule, Schedule.subject_id == Subject.id
-        ).filter(
-            Schedule.class_id == current_student.class_id,
-            Subject.establishment_id == current_student.establishment_id
-        )
-    elif role == "parent":
-        parent_user = get_current_parent(payload, db)
+
         query = query.join(
             Schedule, Schedule.subject_id == Subject.id
         ).join(
-            Student, Student.class_id == Schedule.class_id
+            SchoolClass, SchoolClass.id == Schedule.class_id
+        ).filter(
+            Schedule.class_id == student.class_id,
+            Subject.establishment_id == student.establishment_id,
+            SchoolClass.establishment_id == student.establishment_id
+        )
+
+    elif role == "parent":
+        parent = get_current_parent(payload, db)
+
+        query = query.join(
+            Schedule, Schedule.subject_id == Subject.id
+        ).join(
+            SchoolClass, SchoolClass.id == Schedule.class_id
+        ).join(
+            Student, Student.class_id == SchoolClass.id
         ).join(
             ParentStudent, ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent_user.parent_id,
-            Student.establishment_id == parent_user.establishment_id,
-            Subject.establishment_id == parent_user.establishment_id
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id,
+            Subject.establishment_id == parent.establishment_id
         )
-    elif role == "admin":
-        query = query.filter(Subject.establishment_id == payload.get("establishment_id"))
+
     elif role == "teacher":
         teacher = get_current_teacher(payload, db)
+
         query = query.join(
             Schedule, Schedule.subject_id == Subject.id
+        ).join(
+            SchoolClass, SchoolClass.id == Schedule.class_id
         ).filter(
             Schedule.teacher_id == teacher.id,
-            Subject.establishment_id == teacher.establishment_id
+            Subject.establishment_id == teacher.establishment_id,
+            SchoolClass.establishment_id == teacher.establishment_id
         )
+
+    elif role == "admin":
+        query = query.filter(
+            Subject.establishment_id == payload.get("establishment_id")
+        )
+
     elif role != "super_admin":
         raise HTTPException(status_code=403, detail="Access denied.")
 
     subject = query.first()
+
     if subject is None:
         raise HTTPException(status_code=404, detail="Subject not found.")
+
     return subject
+
+
+# =========================
+# PUT - UPDATE SUBJECT
+# =========================
 
 @app.put("/subjects/{subject_id}", response_model=SubjectResponse)
 def update_subject(
@@ -2119,36 +2257,27 @@ def update_subject(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
-    current_establishment_id = payload.get("establishment_id")
+    role = payload.get("role")
+    establishment_id = payload.get("establishment_id")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to update subjects."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to update subjects.")
 
-    subject = db.query(Subject).filter(
+    query = db.query(Subject).filter(
         Subject.id == subject_id
-    ).first()
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Subject.establishment_id == establishment_id
+        )
+
+    subject = query.first()
 
     if subject is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Subject not found."
-        )
-
-    if current_role == "admin":
-        if subject.establishment_id != current_establishment_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+        raise HTTPException(status_code=404, detail="Subject not found.")
 
     if subject_data.establishment_id != subject.establishment_id:
         raise HTTPException(
@@ -2156,18 +2285,14 @@ def update_subject(
             detail="You cannot move subjects to another establishment."
         )
 
-    subject.name = subject_data.name
+    subject.name = subject_data.name.strip()
 
     try:
         db.commit()
+        db.refresh(subject)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Unable to update subject. Check for duplicate data."
-        )
-
-    db.refresh(subject)
+        raise HTTPException(status_code=409, detail="Unable to update subject. Check for duplicate data.")
 
     return subject
 
@@ -2185,35 +2310,26 @@ def delete_subject(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
-    current_role = payload.get("role")
+    role = payload.get("role")
 
-    if current_role not in ["admin", "super_admin"]:
-        raise HTTPException(
-            status_code=403,
-            detail="You are not allowed to delete subjects."
-        )
+    if role not in ["admin", "super_admin"]:
+        raise HTTPException(status_code=403, detail="You are not allowed to delete subjects.")
 
-    subject = db.query(Subject).filter(
+    query = db.query(Subject).filter(
         Subject.id == subject_id
-    ).first()
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Subject.establishment_id == payload.get("establishment_id")
+        )
+
+    subject = query.first()
 
     if subject is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Subject not found."
-        )
-
-    if current_role == "admin":
-        if subject.establishment_id != payload.get("establishment_id"):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied."
-            )
+        raise HTTPException(status_code=404, detail="Subject not found.")
 
     db.delete(subject)
 
@@ -2226,9 +2342,7 @@ def delete_subject(
             detail="Unable to delete subject because it is linked to other data."
         )
 
-    return {
-        "message": "Subject deleted successfully."
-    }
+    return {"message": "Subject deleted successfully."}
 
 # =========================
 # PARENTS
@@ -2239,6 +2353,11 @@ def delete_subject(
 # CREATE PARENT
 # =========================
 
+
+
+# ============================================================
+# PARENTS MODULE
+# ============================================================
 
 # =========================
 # CREATE PARENT
@@ -2276,10 +2395,12 @@ def create_parent(
         raise HTTPException(status_code=404, detail="Establishment not found.")
 
     new_parent = Parent(**parent.model_dump())
+
     db.add(new_parent)
 
     try:
         db.commit()
+        db.refresh(new_parent)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
@@ -2287,7 +2408,6 @@ def create_parent(
             detail="Unable to create parent. Check the submitted data."
         )
 
-    db.refresh(new_parent)
     return new_parent
 
 
@@ -2313,8 +2433,9 @@ def get_parents(
     query = db.query(Parent)
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-        query = query.filter(Parent.establishment_id == establishment_id)
+        query = query.filter(
+            Parent.establishment_id == payload.get("establishment_id")
+        )
 
     return query.all()
 
@@ -2339,11 +2460,14 @@ def get_parent(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Parent).filter(Parent.id == parent_id)
+    query = db.query(Parent).filter(
+        Parent.id == parent_id
+    )
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-        query = query.filter(Parent.establishment_id == establishment_id)
+        query = query.filter(
+            Parent.establishment_id == payload.get("establishment_id")
+        )
 
     parent = query.first()
 
@@ -2374,11 +2498,14 @@ def update_parent(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Parent).filter(Parent.id == parent_id)
+    query = db.query(Parent).filter(
+        Parent.id == parent_id
+    )
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-        query = query.filter(Parent.establishment_id == establishment_id)
+        query = query.filter(
+            Parent.establishment_id == payload.get("establishment_id")
+        )
 
     parent = query.first()
 
@@ -2391,11 +2518,19 @@ def update_parent(
             detail="A parent cannot be moved to another establishment."
         )
 
+    establishment = db.query(Establishment).filter(
+        Establishment.id == parent_data.establishment_id
+    ).first()
+
+    if establishment is None:
+        raise HTTPException(status_code=404, detail="Establishment not found.")
+
     for key, value in parent_data.model_dump().items():
         setattr(parent, key, value)
 
     try:
         db.commit()
+        db.refresh(parent)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
@@ -2403,7 +2538,6 @@ def update_parent(
             detail="Unable to update parent. Check the submitted data."
         )
 
-    db.refresh(parent)
     return parent
 
 
@@ -2427,11 +2561,14 @@ def delete_parent(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Parent).filter(Parent.id == parent_id)
+    query = db.query(Parent).filter(
+        Parent.id == parent_id
+    )
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-        query = query.filter(Parent.establishment_id == establishment_id)
+        query = query.filter(
+            Parent.establishment_id == payload.get("establishment_id")
+        )
 
     parent = query.first()
 
@@ -2449,7 +2586,12 @@ def delete_parent(
             detail="Unable to delete parent because it is linked to other data."
         )
 
-    return {"message": "Parent deleted successfully"}
+    return {"message": "Parent deleted successfully."}
+
+
+# ============================================================
+# PARENT-STUDENT MODULE
+# ============================================================
 
 # =========================
 # LINK PARENT TO STUDENT
@@ -2495,11 +2637,8 @@ def link_parent_to_student(
             detail="Parent and student must belong to the same establishment."
         )
 
-    if role == "admin":
-        establishment_id = payload.get("establishment_id")
-
-        if parent.establishment_id != establishment_id:
-            raise HTTPException(status_code=403, detail="Access denied.")
+    if role == "admin" and parent.establishment_id != payload.get("establishment_id"):
+        raise HTTPException(status_code=403, detail="Access denied.")
 
     existing_link = db.query(ParentStudent).filter(
         ParentStudent.parent_id == data.parent_id,
@@ -2521,6 +2660,7 @@ def link_parent_to_student(
 
     try:
         db.commit()
+        db.refresh(new_link)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
@@ -2528,8 +2668,8 @@ def link_parent_to_student(
             detail="Unable to link parent and student."
         )
 
-    db.refresh(new_link)
     return new_link
+
 
 # =========================
 # GET MY CHILDREN (PARENT)
@@ -2543,81 +2683,74 @@ def get_my_children(
     payload = get_authenticated_payload(token, db)
 
     if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
 
     if payload.get("role") != "parent":
-        raise HTTPException(
-            status_code=403,
-            detail="Parent access required."
-        )
+        raise HTTPException(status_code=403, detail="Parent access required.")
 
-    user_id = payload.get("sub")
+    parent_user = get_current_parent(payload, db)
 
-    if user_id is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid token."
-        )
-
-    current_user = db.query(User).filter(
-        User.id == int(user_id),
-        User.role == "parent",
-        User.is_active == True
-    ).first()
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Parent account not found or inactive."
-        )
-
-    if current_user.parent_id is None:
-        raise HTTPException(
-            status_code=404,
-            detail="No parent record linked to this account."
-        )
+    if parent_user is None:
+        raise HTTPException(status_code=404, detail="Parent record not found.")
 
     children = db.query(Student).join(
         ParentStudent,
         ParentStudent.student_id == Student.id
     ).filter(
-        ParentStudent.parent_id == current_user.parent_id,
-        Student.establishment_id == current_user.establishment_id
+        ParentStudent.parent_id == parent_user.parent_id,
+        Student.establishment_id == parent_user.establishment_id
     ).all()
 
     return children
 
-# =========================
+
+# ============================================================
 # TEACHER TEACHING-SCOPE HELPERS
-# =========================
+# ============================================================
 
 def teacher_teaches_student_subject(
-    db: Session, teacher: Teacher, student: Student, subject_id: int
+    db: Session,
+    teacher: Teacher,
+    student: Student,
+    subject_id: int
 ) -> bool:
-    if student.class_id is None or student.establishment_id != teacher.establishment_id:
+
+    if (
+        student.class_id is None
+        or student.establishment_id != teacher.establishment_id
+    ):
         return False
 
     return db.query(Schedule).join(
-        SchoolClass, Schedule.class_id == SchoolClass.id
+        SchoolClass,
+        Schedule.class_id == SchoolClass.id
+    ).join(
+        Subject,
+        Schedule.subject_id == Subject.id
     ).filter(
         Schedule.teacher_id == teacher.id,
         Schedule.class_id == student.class_id,
         Schedule.subject_id == subject_id,
-        SchoolClass.establishment_id == teacher.establishment_id
+        SchoolClass.establishment_id == teacher.establishment_id,
+        Subject.establishment_id == teacher.establishment_id
     ).first() is not None
 
 
 def teacher_teaches_student_class(
-    db: Session, teacher: Teacher, student: Student
+    db: Session,
+    teacher: Teacher,
+    student: Student
 ) -> bool:
-    if student.class_id is None or student.establishment_id != teacher.establishment_id:
+
+    if (
+        student.class_id is None
+        or student.establishment_id != teacher.establishment_id
+    ):
         return False
 
     return db.query(Schedule).join(
-        SchoolClass, Schedule.class_id == SchoolClass.id
+        SchoolClass,
+        Schedule.class_id == SchoolClass.id
     ).filter(
         Schedule.teacher_id == teacher.id,
         Schedule.class_id == student.class_id,
@@ -2625,8 +2758,12 @@ def teacher_teaches_student_class(
     ).first() is not None
 
 
+# ============================================================
+# GRADES MODULE
+# ============================================================
+
 # =========================
-# GRADES
+# POST - CREATE GRADE
 # =========================
 
 @app.post("/grades", response_model=GradeResponse)
@@ -2636,6 +2773,10 @@ def create_grade(
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
 
     if role not in ["admin", "super_admin", "teacher"]:
@@ -2643,7 +2784,480 @@ def create_grade(
 
     teacher = get_current_teacher(payload, db) if role == "teacher" else None
 
-    student_query = db.query(Student).filter(Student.id == grade.student_id)
+    student_query = db.query(Student).filter(
+        Student.id == grade.student_id
+    )
+
+    if role == "admin":
+        student_query = student_query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "teacher":
+        student_query = student_query.filter(
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    student = student_query.first()
+
+    if student is None:
+        raise HTTPException(status_code=404, detail="Student not found.")
+
+    subject = db.query(Subject).filter(
+        Subject.id == grade.subject_id,
+        Subject.establishment_id == student.establishment_id
+    ).first()
+
+    if subject is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Subject not found in this establishment."
+        )
+
+    if role == "teacher":
+        if not teacher_teaches_student_subject(
+            db, teacher, student, grade.subject_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You can only add grades for students and subjects assigned to you."
+            )
+
+        teacher_id = teacher.id
+
+    else:
+        teacher_id = grade.teacher_id
+
+        if teacher_id is not None:
+            assigned_teacher = db.query(Teacher).filter(
+                Teacher.id == teacher_id,
+                Teacher.establishment_id == student.establishment_id
+            ).first()
+
+            if assigned_teacher is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Teacher not found in this establishment."
+                )
+
+    new_grade = Grade(
+        student_id=grade.student_id,
+        subject_id=grade.subject_id,
+        teacher_id=teacher_id,
+        score=grade.score,
+        exam_date=grade.exam_date
+    )
+
+    db.add(new_grade)
+
+    try:
+        db.commit()
+        db.refresh(new_grade)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Could not create grade.")
+
+    return new_grade
+
+
+# =========================
+# GET ALL GRADES
+# =========================
+
+@app.get("/grades", response_model=list[GradeResponse])
+def get_grades(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
+    role = payload.get("role")
+
+    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    query = db.query(Grade).join(
+        Student,
+        Grade.student_id == Student.id
+    ).join(
+        Subject,
+        Grade.subject_id == Subject.id
+    ).filter(
+        Student.establishment_id == Subject.establishment_id
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "parent":
+        parent_user = get_current_parent(payload, db)
+
+        if parent_user is None:
+            raise HTTPException(status_code=403, detail="Parent account not found.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent_user.parent_id,
+            Student.establishment_id == parent_user.establishment_id
+        )
+
+    elif role == "student":
+        current_student = get_current_student(payload, db)
+
+        query = query.filter(
+            Grade.student_id == current_student.id,
+            Student.establishment_id == current_student.establishment_id
+        )
+
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+
+        query = query.filter(
+            Grade.teacher_id == teacher.id,
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    return query.all()
+
+
+# =========================
+# GET GRADE BY ID
+# =========================
+
+@app.get("/grades/{grade_id}", response_model=GradeResponse)
+def get_grade(
+    grade_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
+    role = payload.get("role")
+
+    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    query = db.query(Grade).join(
+        Student,
+        Grade.student_id == Student.id
+    ).join(
+        Subject,
+        Grade.subject_id == Subject.id
+    ).filter(
+        Grade.id == grade_id,
+        Student.establishment_id == Subject.establishment_id
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "parent":
+        parent_user = get_current_parent(payload, db)
+
+        if parent_user is None:
+            raise HTTPException(status_code=403, detail="Parent account not found.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent_user.parent_id,
+            Student.establishment_id == parent_user.establishment_id
+        )
+
+    elif role == "student":
+        current_student = get_current_student(payload, db)
+
+        query = query.filter(
+            Grade.student_id == current_student.id,
+            Student.establishment_id == current_student.establishment_id
+        )
+
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+
+        query = query.filter(
+            Grade.teacher_id == teacher.id,
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    result = query.first()
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="Grade not found.")
+
+    return result
+
+
+# =========================
+# PUT - UPDATE GRADE
+# =========================
+
+@app.put("/grades/{grade_id}", response_model=GradeResponse)
+def update_grade(
+    grade_id: int,
+    grade_data: GradeCreate,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
+    role = payload.get("role")
+
+    if role not in ["admin", "super_admin", "teacher"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    teacher = get_current_teacher(payload, db) if role == "teacher" else None
+
+    query = db.query(Grade).join(
+        Student,
+        Grade.student_id == Student.id
+    ).filter(
+        Grade.id == grade_id
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "teacher":
+        query = query.filter(
+            Grade.teacher_id == teacher.id,
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    existing_grade = query.first()
+
+    if existing_grade is None:
+        raise HTTPException(status_code=404, detail="Grade not found.")
+
+    if role == "teacher":
+        original_student = db.query(Student).filter(
+            Student.id == existing_grade.student_id,
+            Student.establishment_id == teacher.establishment_id
+        ).first()
+
+        if original_student is None or not teacher_teaches_student_subject(
+            db,
+            teacher,
+            original_student,
+            existing_grade.subject_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to this student's class and subject."
+            )
+
+    student_query = db.query(Student).filter(
+        Student.id == grade_data.student_id
+    )
+
+    if role == "admin":
+        student_query = student_query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "teacher":
+        student_query = student_query.filter(
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    else:
+        original_student = db.query(Student).filter(
+            Student.id == existing_grade.student_id
+        ).first()
+
+        if original_student is None:
+            raise HTTPException(status_code=404, detail="Original student not found.")
+
+        student_query = student_query.filter(
+            Student.establishment_id == original_student.establishment_id
+        )
+
+    student = student_query.first()
+
+    if student is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found in the permitted establishment."
+        )
+
+    subject = db.query(Subject).filter(
+        Subject.id == grade_data.subject_id,
+        Subject.establishment_id == student.establishment_id
+    ).first()
+
+    if subject is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Subject not found in this establishment."
+        )
+
+    if role == "teacher":
+        if not teacher_teaches_student_subject(
+            db, teacher, student, grade_data.subject_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You can only update grades for your assigned students and subjects."
+            )
+
+        teacher_id = teacher.id
+
+    else:
+        teacher_id = grade_data.teacher_id
+
+        if teacher_id is not None:
+            assigned_teacher = db.query(Teacher).filter(
+                Teacher.id == teacher_id,
+                Teacher.establishment_id == student.establishment_id
+            ).first()
+
+            if assigned_teacher is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Teacher not found in this establishment."
+                )
+
+    existing_grade.student_id = student.id
+    existing_grade.subject_id = grade_data.subject_id
+    existing_grade.teacher_id = teacher_id
+    existing_grade.score = grade_data.score
+    existing_grade.exam_date = grade_data.exam_date
+
+    try:
+        db.commit()
+        db.refresh(existing_grade)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Could not update grade.")
+
+    return existing_grade
+
+
+# =========================
+# DELETE GRADE
+# =========================
+
+@app.delete("/grades/{grade_id}")
+def delete_grade(
+    grade_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
+    role = payload.get("role")
+
+    if role not in ["admin", "super_admin", "teacher"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    teacher = get_current_teacher(payload, db) if role == "teacher" else None
+
+    query = db.query(Grade).join(
+        Student,
+        Grade.student_id == Student.id
+    ).join(
+        Subject,
+        Grade.subject_id == Subject.id
+    ).filter(
+        Grade.id == grade_id,
+        Student.establishment_id == Subject.establishment_id
+    )
+
+    if role == "admin":
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
+    elif role == "teacher":
+        query = query.filter(
+            Grade.teacher_id == teacher.id,
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    grade = query.first()
+
+    if grade is None:
+        raise HTTPException(status_code=404, detail="Grade not found.")
+
+    if role == "teacher":
+        grade_student = db.query(Student).filter(
+            Student.id == grade.student_id,
+            Student.establishment_id == teacher.establishment_id
+        ).first()
+
+        if grade_student is None or not teacher_teaches_student_subject(
+            db,
+            teacher,
+            grade_student,
+            grade.subject_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to this student's class and subject."
+            )
+
+    db.delete(grade)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Could not delete grade.")
+
+    return {"message": "Grade deleted successfully."}
+
+
+# ============================================================
+# ATTENDANCE MODULE
+# ============================================================
+
+# =========================
+# POST - CREATE ATTENDANCE
+# =========================
+
+@app.post("/attendance", response_model=AttendanceResponse, status_code=201)
+def create_attendance(
+    attendance: AttendanceCreate,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
+    role = payload.get("role")
+
+    if role not in ["admin", "super_admin", "teacher"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    teacher = get_current_teacher(payload, db) if role == "teacher" else None
+
+    student_query = db.query(Student).filter(
+        Student.id == attendance.student_id
+    )
+
     if role == "admin":
         student_query = student_query.filter(
             Student.establishment_id == payload.get("establishment_id")
@@ -2654,349 +3268,192 @@ def create_grade(
         )
 
     student = student_query.first()
+
     if student is None:
         raise HTTPException(status_code=404, detail="Student not found.")
 
-    subject = db.query(Subject).filter(
-        Subject.id == grade.subject_id,
-        Subject.establishment_id == student.establishment_id
-    ).first()
-    if subject is None:
-        raise HTTPException(status_code=404, detail="Subject not found in this establishment.")
+    if role == "teacher" and not teacher_teaches_student_class(
+        db, teacher, student
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only record attendance for students in your assigned classes."
+        )
 
-    if role == "teacher":
-        if not teacher_teaches_student_subject(db, teacher, student, grade.subject_id):
-            raise HTTPException(
-                status_code=403,
-                detail="You can only add grades for students and subjects assigned to you."
-            )
-        teacher_id = teacher.id
-    else:
-        teacher_id = grade.teacher_id
-        if teacher_id is not None and db.query(Teacher).filter(
-            Teacher.id == teacher_id,
-            Teacher.establishment_id == student.establishment_id
-        ).first() is None:
-            raise HTTPException(status_code=404, detail="Teacher not found in this establishment.")
-
-    new_grade = Grade(
-        student_id=grade.student_id,
-        subject_id=grade.subject_id,
-        teacher_id=teacher_id,
-        score=grade.score,
-        exam_date=grade.exam_date
+    new_attendance = Attendance(
+        student_id=student.id,
+        attendance_date=attendance.attendance_date,
+        status=attendance.status,
+        justification=attendance.justification
     )
-    db.add(new_grade)
-    try:
-        db.commit()
-        db.refresh(new_grade)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Could not create grade.")
-    return new_grade
 
-
-@app.get("/grades", response_model=list[GradeResponse])
-def get_grades(token: str = Depends(security), db: Session = Depends(get_db)):
-    payload = get_authenticated_payload(token, db)
-    role = payload.get("role")
-    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
-        raise HTTPException(status_code=403, detail="Access denied.")
-
-    query = db.query(Grade).join(Student, Grade.student_id == Student.id)
-    if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "parent":
-        user = db.query(User).filter(User.id == int(payload.get("sub")), User.role == "parent", User.is_active.is_(True)).first()
-        if user is None or user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not found or not linked.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(
-            ParentStudent.parent_id == user.parent_id,
-            Student.establishment_id == user.establishment_id
-        )
-    elif role == "student":
-        current_student = get_current_student(payload, db)
-        query = query.filter(Grade.student_id == current_student.id)
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = query.filter(
-            Grade.teacher_id == teacher.id,
-            Student.establishment_id == teacher.establishment_id
-        )
-    return query.all()
-
-
-@app.get("/grades/{grade_id}", response_model=GradeResponse)
-def get_grade(grade_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
-    payload = get_authenticated_payload(token, db)
-    role = payload.get("role")
-    if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
-        raise HTTPException(status_code=403, detail="Access denied.")
-
-    query = db.query(Grade).join(Student, Grade.student_id == Student.id).filter(Grade.id == grade_id)
-    if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "parent":
-        user = db.query(User).filter(User.id == int(payload.get("sub")), User.role == "parent", User.is_active.is_(True)).first()
-        if user is None or user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not found or not linked.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(
-            ParentStudent.parent_id == user.parent_id,
-            Student.establishment_id == user.establishment_id
-        )
-    elif role == "student":
-        current_student = get_current_student(payload, db)
-        query = query.filter(Grade.student_id == current_student.id)
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = query.filter(
-            Grade.teacher_id == teacher.id,
-            Student.establishment_id == teacher.establishment_id
-        )
-
-    result = query.first()
-    if result is None:
-        raise HTTPException(status_code=404, detail="Grade not found.")
-    return result
-
-
-@app.put("/grades/{grade_id}", response_model=GradeResponse)
-def update_grade(
-    grade_id: int,
-    grade_data: GradeCreate,
-    token: str = Depends(security),
-    db: Session = Depends(get_db)
-):
-    payload = get_authenticated_payload(token, db)
-    role = payload.get("role")
-    if role not in ["admin", "super_admin", "teacher"]:
-        raise HTTPException(status_code=403, detail="Access denied.")
-
-    teacher = get_current_teacher(payload, db) if role == "teacher" else None
-    query = db.query(Grade).join(Student, Grade.student_id == Student.id).filter(Grade.id == grade_id)
-    if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        query = query.filter(
-            Grade.teacher_id == teacher.id,
-            Student.establishment_id == teacher.establishment_id
-        )
-
-    existing_grade = query.first()
-    if existing_grade is None:
-        raise HTTPException(status_code=404, detail="Grade not found.")
-
-    if role == "teacher":
-        original_student = db.query(Student).filter(
-            Student.id == existing_grade.student_id,
-            Student.establishment_id == teacher.establishment_id
-        ).first()
-        if original_student is None or not teacher_teaches_student_subject(
-            db, teacher, original_student, existing_grade.subject_id
-        ):
-            raise HTTPException(status_code=403, detail="You are not assigned to this student's class and subject.")
-
-    student_query = db.query(Student).filter(Student.id == grade_data.student_id)
-    if role == "admin":
-        original_student = db.query(Student).filter(Student.id == existing_grade.student_id).first()
-        if original_student is None:
-            raise HTTPException(status_code=404, detail="Student not found.")
-        student_query = student_query.filter(Student.establishment_id == original_student.establishment_id)
-    elif role == "teacher":
-        student_query = student_query.filter(Student.establishment_id == teacher.establishment_id)
-
-    student = student_query.first()
-    if student is None:
-        raise HTTPException(status_code=404, detail="Student not found in the permitted establishment.")
-
-    subject = db.query(Subject).filter(
-        Subject.id == grade_data.subject_id,
-        Subject.establishment_id == student.establishment_id
-    ).first()
-    if subject is None:
-        raise HTTPException(status_code=404, detail="Subject not found in this establishment.")
-
-    if role == "teacher":
-        if not teacher_teaches_student_subject(db, teacher, student, grade_data.subject_id):
-            raise HTTPException(status_code=403, detail="You can only update grades for your assigned students and subjects.")
-        teacher_id = teacher.id
-    else:
-        teacher_id = grade_data.teacher_id
-        if teacher_id is not None and db.query(Teacher).filter(
-            Teacher.id == teacher_id,
-            Teacher.establishment_id == student.establishment_id
-        ).first() is None:
-            raise HTTPException(status_code=404, detail="Teacher not found in this establishment.")
-
-    existing_grade.student_id = student.id
-    existing_grade.subject_id = grade_data.subject_id
-    existing_grade.teacher_id = teacher_id
-    existing_grade.score = grade_data.score
-    existing_grade.exam_date = grade_data.exam_date
-    try:
-        db.commit()
-        db.refresh(existing_grade)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Could not update grade.")
-    return existing_grade
-
-
-@app.delete("/grades/{grade_id}")
-def delete_grade(
-    grade_id: int,
-    token: str = Depends(security),
-    db: Session = Depends(get_db)
-):
-    payload = get_authenticated_payload(token, db)
-    role = payload.get("role")
-    if role not in ["admin", "super_admin", "teacher"]:
-        raise HTTPException(status_code=403, detail="Access denied.")
-
-    query = db.query(Grade).join(Student, Grade.student_id == Student.id).filter(Grade.id == grade_id)
-    if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = query.filter(
-            Grade.teacher_id == teacher.id,
-            Student.establishment_id == teacher.establishment_id
-        )
-    grade = query.first()
-    if grade is None:
-        raise HTTPException(status_code=404, detail="Grade not found.")
-    if role == "teacher":
-        grade_student = db.query(Student).filter(
-            Student.id == grade.student_id,
-            Student.establishment_id == teacher.establishment_id
-        ).first()
-        if grade_student is None or not teacher_teaches_student_subject(
-            db, teacher, grade_student, grade.subject_id
-        ):
-            raise HTTPException(status_code=403, detail="You are not assigned to this student's class and subject.")
-    db.delete(grade)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Could not delete grade.")
-    return {"message": "Grade deleted successfully"}
-
-
-# =========================
-# ATTENDANCE
-# =========================
-
-@app.post("/attendance", response_model=AttendanceResponse, status_code=201)
-def create_attendance(
-    attendance: AttendanceCreate,
-    token: str = Depends(security),
-    db: Session = Depends(get_db)
-):
-    payload = get_authenticated_payload(token, db)
-    role = payload.get("role")
-    if role not in ["admin", "super_admin", "teacher"]:
-        raise HTTPException(status_code=403, detail="Access denied.")
-
-    teacher = get_current_teacher(payload, db) if role == "teacher" else None
-    student_query = db.query(Student).filter(Student.id == attendance.student_id)
-    if role == "admin":
-        student_query = student_query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        student_query = student_query.filter(Student.establishment_id == teacher.establishment_id)
-    student = student_query.first()
-    if student is None:
-        raise HTTPException(status_code=404, detail="Student not found.")
-
-    if role == "teacher" and not teacher_teaches_student_class(db, teacher, student):
-        raise HTTPException(status_code=403, detail="You can only record attendance for students in your assigned classes.")
-
-    new_attendance = Attendance(**attendance.model_dump())
     db.add(new_attendance)
+
     try:
         db.commit()
         db.refresh(new_attendance)
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not create attendance.")
+
     return new_attendance
 
 
+# =========================
+# GET - ALL ATTENDANCE
+# =========================
+
 @app.get("/attendance", response_model=list[AttendanceResponse])
-def get_attendance(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_attendance(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Attendance).join(Student, Attendance.student_id == Student.id)
+    query = db.query(Attendance).join(
+        Student,
+        Attendance.student_id == Student.id
+    )
+
     if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "parent":
-        user = db.query(User).filter(User.id == int(payload.get("sub")), User.role == "parent", User.is_active.is_(True)).first()
-        if user is None or user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(
-            ParentStudent.parent_id == user.parent_id,
-            Student.establishment_id == user.establishment_id
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
         )
+
+    elif role == "parent":
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
         current_student = get_current_student(payload, db)
-        query = query.filter(Attendance.student_id == current_student.id)
+
+        query = query.filter(
+            Attendance.student_id == current_student.id,
+            Student.establishment_id == current_student.establishment_id
+        )
+
     elif role == "teacher":
         teacher = get_current_teacher(payload, db)
-        taught_class_ids = db.query(Schedule.class_id).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
+
+        taught_class_ids = db.query(
+            Schedule.class_id
+        ).join(
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
         ).filter(
             Schedule.teacher_id == teacher.id,
             SchoolClass.establishment_id == teacher.establishment_id
         ).distinct()
+
         query = query.filter(
             Student.class_id.in_(taught_class_ids),
             Student.establishment_id == teacher.establishment_id
         )
+
     return query.all()
 
 
+# =========================
+# GET - ATTENDANCE BY ID
+# =========================
+
 @app.get("/attendance/{attendance_id}", response_model=AttendanceResponse)
-def get_attendance_by_id(attendance_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_attendance_by_id(
+    attendance_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Attendance).join(Student, Attendance.student_id == Student.id).filter(Attendance.id == attendance_id)
+    query = db.query(Attendance).join(
+        Student,
+        Attendance.student_id == Student.id
+    ).filter(
+        Attendance.id == attendance_id
+    )
+
     if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
-    elif role == "parent":
-        user = db.query(User).filter(User.id == int(payload.get("sub")), User.role == "parent", User.is_active.is_(True)).first()
-        if user is None or user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(
-            ParentStudent.parent_id == user.parent_id,
-            Student.establishment_id == user.establishment_id
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
         )
+
+    elif role == "parent":
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
         current_student = get_current_student(payload, db)
-        query = query.filter(Attendance.student_id == current_student.id)
+
+        query = query.filter(
+            Attendance.student_id == current_student.id,
+            Student.establishment_id == current_student.establishment_id
+        )
+
     elif role == "teacher":
         teacher = get_current_teacher(payload, db)
-        taught_class_ids = db.query(Schedule.class_id).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
+
+        taught_class_ids = db.query(
+            Schedule.class_id
+        ).join(
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
         ).filter(
             Schedule.teacher_id == teacher.id,
             SchoolClass.establishment_id == teacher.establishment_id
         ).distinct()
+
         query = query.filter(
             Student.class_id.in_(taught_class_ids),
             Student.establishment_id == teacher.establishment_id
         )
 
     result = query.first()
+
     if result is None:
         raise HTTPException(status_code=404, detail="Attendance not found.")
+
     return result
 
+
+# =========================
+# PUT - UPDATE ATTENDANCE
+# =========================
 
 @app.put("/attendance/{attendance_id}", response_model=AttendanceResponse)
 def update_attendance(
@@ -3006,55 +3463,109 @@ def update_attendance(
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     teacher = get_current_teacher(payload, db) if role == "teacher" else None
+
     attendance_query = db.query(Attendance).join(
-        Student, Attendance.student_id == Student.id
-    ).filter(Attendance.id == attendance_id)
+        Student,
+        Attendance.student_id == Student.id
+    ).filter(
+        Attendance.id == attendance_id
+    )
+
     if role == "admin":
-        attendance_query = attendance_query.filter(Student.establishment_id == payload.get("establishment_id"))
+        attendance_query = attendance_query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "teacher":
-        attendance_query = attendance_query.filter(Student.establishment_id == teacher.establishment_id)
+        attendance_query = attendance_query.filter(
+            Student.establishment_id == teacher.establishment_id
+        )
 
     existing_attendance = attendance_query.first()
+
     if existing_attendance is None:
         raise HTTPException(status_code=404, detail="Attendance not found.")
 
-    student_query = db.query(Student).filter(Student.id == attendance_data.student_id)
+    original_student = db.query(Student).filter(
+        Student.id == existing_attendance.student_id
+    ).first()
+
+    if original_student is None:
+        raise HTTPException(status_code=404, detail="Original student not found.")
+
+    # A teacher must be assigned to the original student's class.
+    if role == "teacher":
+        if not teacher_teaches_student_class(db, teacher, original_student):
+            raise HTTPException(
+                status_code=403,
+                detail="You cannot update attendance outside your assigned classes."
+            )
+
+    # Find the new student, if the attendance is being reassigned.
+    student_query = db.query(Student).filter(
+        Student.id == attendance_data.student_id
+    )
+
     if role == "admin":
-        original_student = db.query(Student).filter(Student.id == existing_attendance.student_id).first()
-        if original_student is None:
-            raise HTTPException(status_code=404, detail="Student not found.")
-        student_query = student_query.filter(Student.establishment_id == original_student.establishment_id)
+        student_query = student_query.filter(
+            Student.establishment_id == original_student.establishment_id
+        )
+
     elif role == "teacher":
-        student_query = student_query.filter(Student.establishment_id == teacher.establishment_id)
+        student_query = student_query.filter(
+            Student.establishment_id == teacher.establishment_id
+        )
+
+    else:
+        # Super Admin can manage all schools, but this record
+        # remains associated with its original establishment.
+        student_query = student_query.filter(
+            Student.establishment_id == original_student.establishment_id
+        )
 
     student = student_query.first()
+
     if student is None:
-        raise HTTPException(status_code=404, detail="Student not found in the permitted establishment.")
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found in the permitted establishment."
+        )
 
     if role == "teacher":
-        original_student = db.query(Student).filter(Student.id == existing_attendance.student_id).first()
-        if original_student is None or not teacher_teaches_student_class(db, teacher, original_student):
-            raise HTTPException(status_code=403, detail="You cannot update attendance outside your assigned classes.")
         if not teacher_teaches_student_class(db, teacher, student):
-            raise HTTPException(status_code=403, detail="You can only record attendance for students in your assigned classes.")
+            raise HTTPException(
+                status_code=403,
+                detail="You can only record attendance for students in your assigned classes."
+            )
 
     existing_attendance.student_id = student.id
     existing_attendance.attendance_date = attendance_data.attendance_date
     existing_attendance.status = attendance_data.status
     existing_attendance.justification = attendance_data.justification
+
     try:
         db.commit()
         db.refresh(existing_attendance)
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not update attendance.")
+
     return existing_attendance
 
+
+# =========================
+# DELETE - ATTENDANCE
+# =========================
 
 @app.delete("/attendance/{attendance_id}")
 def delete_attendance(
@@ -3063,50 +3574,81 @@ def delete_attendance(
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Attendance).join(Student, Attendance.student_id == Student.id).filter(Attendance.id == attendance_id)
+    query = db.query(Attendance).join(
+        Student,
+        Attendance.student_id == Student.id
+    ).filter(
+        Attendance.id == attendance_id
+    )
+
     if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "teacher":
         teacher = get_current_teacher(payload, db)
-        taught_class_ids = db.query(Schedule.class_id).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
+
+        taught_class_ids = db.query(
+            Schedule.class_id
+        ).join(
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
         ).filter(
             Schedule.teacher_id == teacher.id,
             SchoolClass.establishment_id == teacher.establishment_id
         ).distinct()
+
         query = query.filter(
             Student.establishment_id == teacher.establishment_id,
             Student.class_id.in_(taught_class_ids)
         )
+
     attendance = query.first()
+
     if attendance is None:
         raise HTTPException(status_code=404, detail="Attendance not found.")
+
+    if role == "teacher":
+        student = db.query(Student).filter(
+            Student.id == attendance.student_id,
+            Student.establishment_id == teacher.establishment_id
+        ).first()
+
+        if student is None or not teacher_teaches_student_class(
+            db, teacher, student
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You cannot delete attendance outside your assigned classes."
+            )
+
     db.delete(attendance)
+
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not delete attendance.")
-    return {"message": "Attendance deleted successfully"}
+
+    return {"message": "Attendance deleted successfully."}
 
 
-# =========================
-# SCHEDULES
-# =========================
-
-
-# =========================
-# SCHEDULES
-# =========================
-
-
+# ============================================================
+# SCHEDULES MODULE
+# ============================================================
 
 # =========================
-# SCHEDULES
+# POST - CREATE SCHEDULE
 # =========================
 
 @app.post("/schedules", response_model=ScheduleResponse, status_code=201)
@@ -3125,20 +3667,18 @@ def create_schedule(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    establishment_id = payload.get("establishment_id")
-
     class_query = db.query(SchoolClass).filter(
         SchoolClass.id == schedule.class_id
     )
 
     if role == "admin":
         class_query = class_query.filter(
-            SchoolClass.establishment_id == establishment_id
+            SchoolClass.establishment_id == payload.get("establishment_id")
         )
 
     class_item = class_query.first()
 
-    if not class_item:
+    if class_item is None:
         raise HTTPException(status_code=404, detail="Class not found.")
 
     target_establishment_id = class_item.establishment_id
@@ -3148,7 +3688,7 @@ def create_schedule(
         Subject.establishment_id == target_establishment_id
     ).first()
 
-    if not subject:
+    if subject is None:
         raise HTTPException(
             status_code=404,
             detail="Subject not found in this establishment."
@@ -3166,7 +3706,6 @@ def create_schedule(
                 detail="Teacher not found in this establishment."
             )
 
-    # Validate class and teacher conflicts even when no teacher is assigned.
     validate_schedule_conflict(
         db=db,
         class_id=schedule.class_id,
@@ -3177,7 +3716,6 @@ def create_schedule(
     )
 
     new_schedule = Schedule(**schedule.model_dump())
-
 
     db.add(new_schedule)
 
@@ -3191,66 +3729,164 @@ def create_schedule(
     return new_schedule
 
 
+# =========================
+# GET - ALL SCHEDULES
+# =========================
+
 @app.get("/schedules", response_model=list[ScheduleResponse])
-def get_schedules(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_schedules(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
-    query = db.query(Schedule).join(SchoolClass, Schedule.class_id == SchoolClass.id)
+
+    query = db.query(Schedule).join(
+        SchoolClass,
+        Schedule.class_id == SchoolClass.id
+    ).join(
+        Subject,
+        Schedule.subject_id == Subject.id
+    ).filter(
+        Subject.establishment_id == SchoolClass.establishment_id
+    )
+
     if role == "admin":
-        query = query.filter(SchoolClass.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            SchoolClass.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "teacher":
-        current_teacher = get_current_teacher(payload, db)
-        query = query.filter(Schedule.teacher_id == current_teacher.id)
+        teacher = get_current_teacher(payload, db)
+
+        query = query.filter(
+            Schedule.teacher_id == teacher.id,
+            SchoolClass.establishment_id == teacher.establishment_id
+        )
+
     elif role == "parent":
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid token.")
-        current_user = db.query(User).filter(User.id == int(user_id), User.role == "parent", User.is_active.is_(True)).first()
-        if current_user is None or current_user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(Student, Student.class_id == SchoolClass.id).join(ParentStudent, ParentStudent.student_id == Student.id).filter(ParentStudent.parent_id == current_user.parent_id, Student.establishment_id == current_user.establishment_id)
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            Student,
+            Student.class_id == SchoolClass.id
+        ).join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
-        current_student = get_current_student(payload, db)
-        if current_student.class_id is None:
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
             return []
-        query = query.filter(Schedule.class_id == current_student.class_id, SchoolClass.establishment_id == current_student.establishment_id)
+
+        query = query.filter(
+            Schedule.class_id == student.class_id,
+            SchoolClass.establishment_id == student.establishment_id
+        )
+
     return query.distinct().all()
 
+
+# =========================
+# GET - SCHEDULE BY ID
+# =========================
+
 @app.get("/schedules/{schedule_id}", response_model=ScheduleResponse)
-def get_schedule(schedule_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_schedule(
+    schedule_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
-    query = db.query(Schedule).join(SchoolClass, Schedule.class_id == SchoolClass.id).filter(Schedule.id == schedule_id)
+
+    query = db.query(Schedule).join(
+        SchoolClass,
+        Schedule.class_id == SchoolClass.id
+    ).join(
+        Subject,
+        Schedule.subject_id == Subject.id
+    ).filter(
+        Schedule.id == schedule_id,
+        Subject.establishment_id == SchoolClass.establishment_id
+    )
+
     if role == "admin":
-        query = query.filter(SchoolClass.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            SchoolClass.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "teacher":
-        current_teacher = get_current_teacher(payload, db)
-        query = query.filter(Schedule.teacher_id == current_teacher.id)
+        teacher = get_current_teacher(payload, db)
+
+        query = query.filter(
+            Schedule.teacher_id == teacher.id,
+            SchoolClass.establishment_id == teacher.establishment_id
+        )
+
     elif role == "parent":
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid token.")
-        current_user = db.query(User).filter(User.id == int(user_id), User.role == "parent", User.is_active.is_(True)).first()
-        if current_user is None or current_user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(Student, Student.class_id == SchoolClass.id).join(ParentStudent, ParentStudent.student_id == Student.id).filter(ParentStudent.parent_id == current_user.parent_id, Student.establishment_id == current_user.establishment_id)
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            Student,
+            Student.class_id == SchoolClass.id
+        ).join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.parent_id,
+            Student.establishment_id == parent.establishment_id,
+            SchoolClass.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
-        current_student = get_current_student(payload, db)
-        if current_student.class_id is None:
+        student = get_current_student(payload, db)
+
+        if student.class_id is None:
             raise HTTPException(status_code=404, detail="Schedule not found.")
-        query = query.filter(Schedule.class_id == current_student.class_id, SchoolClass.establishment_id == current_student.establishment_id)
+
+        query = query.filter(
+            Schedule.class_id == student.class_id,
+            SchoolClass.establishment_id == student.establishment_id
+        )
+
     schedule = query.first()
+
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found.")
+
     return schedule
+
+
+# =========================
+# PUT - UPDATE SCHEDULE
+# =========================
 
 @app.put("/schedules/{schedule_id}", response_model=ScheduleResponse)
 def update_schedule(
@@ -3269,8 +3905,6 @@ def update_schedule(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    establishment_id = payload.get("establishment_id")
-
     schedule_query = db.query(Schedule).join(
         SchoolClass,
         Schedule.class_id == SchoolClass.id
@@ -3280,29 +3914,30 @@ def update_schedule(
 
     if role == "admin":
         schedule_query = schedule_query.filter(
-            SchoolClass.establishment_id == establishment_id
+            SchoolClass.establishment_id == payload.get("establishment_id")
         )
 
     existing_schedule = schedule_query.first()
 
-    if not existing_schedule:
+    if existing_schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found.")
 
     original_class = db.query(SchoolClass).filter(
         SchoolClass.id == existing_schedule.class_id
     ).first()
 
-    if not original_class:
-        raise HTTPException(status_code=404, detail="Class not found.")
+    if original_class is None:
+        raise HTTPException(status_code=404, detail="Original class not found.")
 
     target_establishment_id = original_class.establishment_id
 
+    # A schedule cannot be moved to another establishment.
     class_item = db.query(SchoolClass).filter(
         SchoolClass.id == schedule_data.class_id,
         SchoolClass.establishment_id == target_establishment_id
     ).first()
 
-    if not class_item:
+    if class_item is None:
         raise HTTPException(
             status_code=404,
             detail="Class not found in the same establishment."
@@ -3313,7 +3948,7 @@ def update_schedule(
         Subject.establishment_id == target_establishment_id
     ).first()
 
-    if not subject:
+    if subject is None:
         raise HTTPException(
             status_code=404,
             detail="Subject not found in this establishment."
@@ -3325,13 +3960,12 @@ def update_schedule(
             Teacher.establishment_id == target_establishment_id
         ).first()
 
-        if not teacher:
+        if teacher is None:
             raise HTTPException(
                 status_code=404,
                 detail="Teacher not found in this establishment."
             )
 
-    # Validation obligatoire, même si aucun enseignant n'est affecté
     validate_schedule_conflict(
         db=db,
         class_id=schedule_data.class_id,
@@ -3341,6 +3975,7 @@ def update_schedule(
         end_time=schedule_data.end_time,
         exclude_schedule_id=schedule_id
     )
+
     for key, value in schedule_data.model_dump().items():
         setattr(existing_schedule, key, value)
 
@@ -3353,6 +3988,10 @@ def update_schedule(
 
     return existing_schedule
 
+
+# =========================
+# DELETE - SCHEDULE
+# =========================
 
 @app.delete("/schedules/{schedule_id}")
 def delete_schedule(
@@ -3378,15 +4017,13 @@ def delete_schedule(
     )
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-
         query = query.filter(
-            SchoolClass.establishment_id == establishment_id
+            SchoolClass.establishment_id == payload.get("establishment_id")
         )
 
     schedule = query.first()
 
-    if not schedule:
+    if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found.")
 
     db.delete(schedule)
@@ -3397,21 +4034,12 @@ def delete_schedule(
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not delete schedule.")
 
-    return {"message": "Schedule deleted successfully"}
+    return {"message": "Schedule deleted successfully."}
 
 
-
-# =========================
+# ============================================================
 # FEES
-# =========================
-
-
-
-
-
-# =========================
-# FEES
-# =========================
+# ============================================================
 
 @app.post("/fees", response_model=FeeResponse, status_code=201)
 def create_fee(
@@ -3431,18 +4059,14 @@ def create_fee(
 
     establishment_id = fee.establishment_id
 
-    if role == "admin":
-        if establishment_id != payload.get("establishment_id"):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied to this establishment."
-            )
+    if role == "admin" and establishment_id != payload.get("establishment_id"):
+        raise HTTPException(status_code=403, detail="Access denied to this establishment.")
 
     establishment = db.query(Establishment).filter(
         Establishment.id == establishment_id
     ).first()
 
-    if not establishment:
+    if establishment is None:
         raise HTTPException(status_code=404, detail="Establishment not found.")
 
     new_fee = Fee(**fee.model_dump())
@@ -3460,35 +4084,60 @@ def create_fee(
 
 
 @app.get("/fees", response_model=list[FeeResponse])
-def get_fees(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_fees(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
     query = db.query(Fee)
+
     if role == "admin":
-        query = query.filter(Fee.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Fee.establishment_id == payload.get("establishment_id")
+        )
+
     return query.all()
 
+
 @app.get("/fees/{fee_id}", response_model=FeeResponse)
-def get_fee(fee_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_fee(
+    fee_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
     query = db.query(Fee).filter(Fee.id == fee_id)
+
     if role == "admin":
-        query = query.filter(Fee.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Fee.establishment_id == payload.get("establishment_id")
+        )
+
     fee = query.first()
+
     if fee is None:
         raise HTTPException(status_code=404, detail="Fee not found.")
+
     return fee
+
 
 @app.put("/fees/{fee_id}", response_model=FeeResponse)
 def update_fee(
@@ -3507,20 +4156,16 @@ def update_fee(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    query = db.query(Fee).filter(
-        Fee.id == fee_id
-    )
+    query = db.query(Fee).filter(Fee.id == fee_id)
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-
         query = query.filter(
-            Fee.establishment_id == establishment_id
+            Fee.establishment_id == payload.get("establishment_id")
         )
 
     fee = query.first()
 
-    if not fee:
+    if fee is None:
         raise HTTPException(status_code=404, detail="Fee not found.")
 
     if fee_data.establishment_id != fee.establishment_id:
@@ -3528,13 +4173,6 @@ def update_fee(
             status_code=403,
             detail="Cannot move a fee to another establishment."
         )
-
-    establishment = db.query(Establishment).filter(
-        Establishment.id == fee_data.establishment_id
-    ).first()
-
-    if not establishment:
-        raise HTTPException(status_code=404, detail="Establishment not found.")
 
     for key, value in fee_data.model_dump().items():
         setattr(fee, key, value)
@@ -3565,20 +4203,16 @@ def delete_fee(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    query = db.query(Fee).filter(
-        Fee.id == fee_id
-    )
+    query = db.query(Fee).filter(Fee.id == fee_id)
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-
         query = query.filter(
-            Fee.establishment_id == establishment_id
+            Fee.establishment_id == payload.get("establishment_id")
         )
 
     fee = query.first()
 
-    if not fee:
+    if fee is None:
         raise HTTPException(status_code=404, detail="Fee not found.")
 
     db.delete(fee)
@@ -3589,27 +4223,12 @@ def delete_fee(
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not delete fee.")
 
-    return {"message": "Fee deleted successfully"}
+    return {"message": "Fee deleted successfully."}
 
 
-# =========================
+# ============================================================
 # PAYMENTS
-# =========================
-
-
-# =========================
-# CREATE PAYMENT
-# =========================
-
-
-# =========================
-# PAYMENTS
-# =========================
-
-
-# =========================
-# CREATE PAYMENT
-# =========================
+# ============================================================
 
 @app.post("/payments", response_model=PaymentResponse, status_code=201)
 def create_payment(
@@ -3627,30 +4246,26 @@ def create_payment(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    establishment_id = payload.get("establishment_id")
-
     student_query = db.query(Student).filter(
         Student.id == payment.student_id
     )
 
     if role == "admin":
         student_query = student_query.filter(
-            Student.establishment_id == establishment_id
+            Student.establishment_id == payload.get("establishment_id")
         )
 
     student = student_query.first()
 
-    if not student:
+    if student is None:
         raise HTTPException(status_code=404, detail="Student not found.")
-
-    target_establishment_id = student.establishment_id
 
     fee = db.query(Fee).filter(
         Fee.id == payment.fee_id,
-        Fee.establishment_id == target_establishment_id
+        Fee.establishment_id == student.establishment_id
     ).first()
 
-    if not fee:
+    if fee is None:
         raise HTTPException(
             status_code=404,
             detail="Fee not found in this establishment."
@@ -3670,60 +4285,113 @@ def create_payment(
     return new_payment
 
 
-# =========================
-# GET ALL PAYMENTS
-# =========================
-
 @app.get("/payments", response_model=list[PaymentResponse])
-def get_payments(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_payments(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student"]:
         raise HTTPException(status_code=403, detail="Access denied.")
-    query = db.query(Payment).join(Student, Payment.student_id == Student.id)
+
+    query = db.query(Payment).join(
+        Student,
+        Payment.student_id == Student.id
+    )
+
     if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "parent":
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid token.")
-        current_user = db.query(User).filter(User.id == int(user_id), User.role == "parent", User.is_active.is_(True)).first()
-        if current_user is None or current_user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(ParentStudent.parent_id == current_user.parent_id, Student.establishment_id == current_user.establishment_id)
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.id,
+            Student.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
-        current_student = get_current_student(payload, db)
-        query = query.filter(Payment.student_id == current_student.id)
+        student = get_current_student(payload, db)
+
+        query = query.filter(
+            Payment.student_id == student.id,
+            Student.establishment_id == student.establishment_id
+        )
+
     return query.all()
 
+
 @app.get("/payments/{payment_id}", response_model=PaymentResponse)
-def get_payment(payment_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_payment(
+    payment_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
+
     if payload is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "parent", "student"]:
         raise HTTPException(status_code=403, detail="Access denied.")
-    query = db.query(Payment).join(Student, Payment.student_id == Student.id).filter(Payment.id == payment_id)
+
+    query = db.query(Payment).join(
+        Student,
+        Payment.student_id == Student.id
+    ).filter(
+        Payment.id == payment_id
+    )
+
     if role == "admin":
-        query = query.filter(Student.establishment_id == payload.get("establishment_id"))
+        query = query.filter(
+            Student.establishment_id == payload.get("establishment_id")
+        )
+
     elif role == "parent":
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Invalid token.")
-        current_user = db.query(User).filter(User.id == int(user_id), User.role == "parent", User.is_active.is_(True)).first()
-        if current_user is None or current_user.parent_id is None:
-            raise HTTPException(status_code=403, detail="Parent account not linked to a parent record.")
-        query = query.join(ParentStudent, ParentStudent.student_id == Student.id).filter(ParentStudent.parent_id == current_user.parent_id, Student.establishment_id == current_user.establishment_id)
+        parent = get_current_parent(payload, db)
+
+        if parent is None:
+            raise HTTPException(status_code=403, detail="Parent account not linked.")
+
+        query = query.join(
+            ParentStudent,
+            ParentStudent.student_id == Student.id
+        ).filter(
+            ParentStudent.parent_id == parent.id,
+            Student.establishment_id == parent.establishment_id
+        )
+
     elif role == "student":
-        current_student = get_current_student(payload, db)
-        query = query.filter(Payment.student_id == current_student.id)
+        student = get_current_student(payload, db)
+
+        query = query.filter(
+            Payment.student_id == student.id,
+            Student.establishment_id == student.establishment_id
+        )
+
     payment = query.first()
+
     if payment is None:
         raise HTTPException(status_code=404, detail="Payment not found.")
+
     return payment
+
 
 @app.put("/payments/{payment_id}", response_model=PaymentResponse)
 def update_payment(
@@ -3742,29 +4410,28 @@ def update_payment(
     if role not in ["admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Admin access required.")
 
-    establishment_id = payload.get("establishment_id")
-
     payment_query = db.query(Payment).join(
-        Student, Payment.student_id == Student.id
+        Student,
+        Payment.student_id == Student.id
     ).filter(
         Payment.id == payment_id
     )
 
     if role == "admin":
         payment_query = payment_query.filter(
-            Student.establishment_id == establishment_id
+            Student.establishment_id == payload.get("establishment_id")
         )
 
     existing_payment = payment_query.first()
 
-    if not existing_payment:
+    if existing_payment is None:
         raise HTTPException(status_code=404, detail="Payment not found.")
 
     original_student = db.query(Student).filter(
         Student.id == existing_payment.student_id
     ).first()
 
-    if not original_student:
+    if original_student is None:
         raise HTTPException(status_code=404, detail="Student not found.")
 
     target_establishment_id = original_student.establishment_id
@@ -3774,7 +4441,7 @@ def update_payment(
         Student.establishment_id == target_establishment_id
     ).first()
 
-    if not student:
+    if student is None:
         raise HTTPException(
             status_code=404,
             detail="Student not found in the same establishment."
@@ -3785,7 +4452,7 @@ def update_payment(
         Fee.establishment_id == target_establishment_id
     ).first()
 
-    if not fee:
+    if fee is None:
         raise HTTPException(
             status_code=404,
             detail="Fee not found in this establishment."
@@ -3804,10 +4471,6 @@ def update_payment(
     return existing_payment
 
 
-# =========================
-# DELETE PAYMENT
-# =========================
-
 @app.delete("/payments/{payment_id}")
 def delete_payment(
     payment_id: int,
@@ -3825,21 +4488,20 @@ def delete_payment(
         raise HTTPException(status_code=403, detail="Admin access required.")
 
     query = db.query(Payment).join(
-        Student, Payment.student_id == Student.id
+        Student,
+        Payment.student_id == Student.id
     ).filter(
         Payment.id == payment_id
     )
 
     if role == "admin":
-        establishment_id = payload.get("establishment_id")
-
         query = query.filter(
-            Student.establishment_id == establishment_id
+            Student.establishment_id == payload.get("establishment_id")
         )
 
     payment = query.first()
 
-    if not payment:
+    if payment is None:
         raise HTTPException(status_code=404, detail="Payment not found.")
 
     db.delete(payment)
@@ -3850,14 +4512,29 @@ def delete_payment(
         db.rollback()
         raise HTTPException(status_code=409, detail="Could not delete payment.")
 
-    return {"message": "Payment deleted successfully"}
+    return {"message": "Payment deleted successfully."}
+
+
+# ============================================================
+# HOMEWORKS, ASSESSMENTS, CALENDAR & SCHOOL REGISTRATION
+# ============================================================
+
+# Required imports at the top of main.py if not already present:
+# import html
+# import os
+# import secrets
+# from datetime import datetime, timedelta, timezone
+# from fastapi import Depends, HTTPException
+# from sqlalchemy.orm import Session
+# from sqlalchemy.exc import IntegrityError
+
 
 # =========================
-# HOMEWORKS
+# HOMEWORKS HELPERS
 # =========================
 
 def _homework_class_query(payload: dict, db: Session):
-    """Return class IDs visible to the authenticated role."""
+    """Return the class IDs visible to the authenticated user."""
     role = payload.get("role")
 
     if role == "super_admin":
@@ -3870,12 +4547,16 @@ def _homework_class_query(payload: dict, db: Session):
 
     if role == "teacher":
         teacher = get_current_teacher(payload, db)
-        return db.query(Schedule.class_id).join(
-            SchoolClass, Schedule.class_id == SchoolClass.id
-        ).filter(
-            Schedule.teacher_id == teacher.id,
-            SchoolClass.establishment_id == teacher.establishment_id
-        ).distinct()
+
+        return (
+            db.query(Schedule.class_id)
+            .join(SchoolClass, Schedule.class_id == SchoolClass.id)
+            .filter(
+                Schedule.teacher_id == teacher.id,
+                SchoolClass.establishment_id == teacher.establishment_id
+            )
+            .distinct()
+        )
 
     if role == "student":
         student = get_current_student(payload, db)
@@ -3889,34 +4570,70 @@ def _homework_class_query(payload: dict, db: Session):
         )
 
     if role == "parent":
-        user = get_current_parent(payload, db)
-        return db.query(Student.class_id).join(
-            ParentStudent, ParentStudent.student_id == Student.id
-        ).join(
-            SchoolClass, SchoolClass.id == Student.class_id
-        ).filter(
-            ParentStudent.parent_id == user.parent_id,
-            Student.establishment_id == user.establishment_id,
-            SchoolClass.establishment_id == user.establishment_id,
-            Student.class_id.isnot(None)
-        ).distinct()
+        parent = get_current_parent(payload, db)
+
+        return (
+            db.query(Student.class_id)
+            .join(ParentStudent, ParentStudent.student_id == Student.id)
+            .join(SchoolClass, SchoolClass.id == Student.class_id)
+            .filter(
+                ParentStudent.parent_id == parent.id,
+                Student.establishment_id == parent.establishment_id,
+                SchoolClass.establishment_id == parent.establishment_id,
+                Student.class_id.isnot(None)
+            )
+            .distinct()
+        )
 
     raise HTTPException(status_code=403, detail="Access denied.")
 
 
-def _teacher_has_class_subject(db: Session, teacher: Teacher, class_id: int, subject_id: int) -> bool:
-    return db.query(Schedule).join(
-        SchoolClass, Schedule.class_id == SchoolClass.id
-    ).join(
-        Subject, Schedule.subject_id == Subject.id
-    ).filter(
-        Schedule.teacher_id == teacher.id,
-        Schedule.class_id == class_id,
-        Schedule.subject_id == subject_id,
-        SchoolClass.establishment_id == teacher.establishment_id,
-        Subject.establishment_id == teacher.establishment_id
-    ).first() is not None
+def _teacher_has_class_subject(
+    db: Session,
+    teacher: Teacher,
+    class_id: int,
+    subject_id: int
+) -> bool:
+    return (
+        db.query(Schedule)
+        .join(SchoolClass, Schedule.class_id == SchoolClass.id)
+        .join(Subject, Schedule.subject_id == Subject.id)
+        .filter(
+            Schedule.teacher_id == teacher.id,
+            Schedule.class_id == class_id,
+            Schedule.subject_id == subject_id,
+            SchoolClass.establishment_id == teacher.establishment_id,
+            Subject.establishment_id == teacher.establishment_id
+        )
+        .first()
+        is not None
+    )
 
+
+def _homework_teacher_query(query, teacher: Teacher):
+    """Restrict a teacher to classes and subjects assigned to them."""
+    return (
+        query
+        .join(
+            Schedule,
+            (Schedule.class_id == Homework.class_id)
+            & (Schedule.subject_id == Homework.subject_id)
+        )
+        .join(SchoolClass, SchoolClass.id == Homework.class_id)
+        .join(Subject, Subject.id == Homework.subject_id)
+        .filter(
+            Schedule.teacher_id == teacher.id,
+            Homework.establishment_id == teacher.establishment_id,
+            SchoolClass.establishment_id == teacher.establishment_id,
+            Subject.establishment_id == teacher.establishment_id
+        )
+        .distinct()
+    )
+
+
+# =========================
+# CREATE HOMEWORK
+# =========================
 
 @app.post("/homeworks", response_model=HomeworkResponse, status_code=201)
 def create_homework(
@@ -3933,28 +4650,47 @@ def create_homework(
     school_class = db.query(SchoolClass).filter(
         SchoolClass.id == homework_data.class_id
     ).first()
+
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
 
-    if role == "admin" and school_class.establishment_id != payload.get("establishment_id"):
-        raise HTTPException(status_code=403, detail="You cannot publish homework for another establishment.")
+    if (
+        role == "admin"
+        and school_class.establishment_id != payload.get("establishment_id")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot publish homework for another establishment."
+        )
 
     subject = db.query(Subject).filter(
         Subject.id == homework_data.subject_id,
         Subject.establishment_id == school_class.establishment_id
     ).first()
+
     if subject is None:
-        raise HTTPException(status_code=404, detail="Subject not found in this establishment.")
+        raise HTTPException(
+            status_code=404,
+            detail="Subject not found in this establishment."
+        )
+
+    teacher_id = None
 
     if role == "teacher":
         teacher = get_current_teacher(payload, db)
-        if teacher.establishment_id != school_class.establishment_id or not _teacher_has_class_subject(
-            db, teacher, school_class.id, subject.id
+
+        if (
+            teacher.establishment_id != school_class.establishment_id
+            or not _teacher_has_class_subject(
+                db, teacher, school_class.id, subject.id
+            )
         ):
-            raise HTTPException(status_code=403, detail="You are not assigned to this class and subject.")
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to this class and subject."
+            )
+
         teacher_id = teacher.id
-    else:
-        teacher_id = None
 
     new_homework = Homework(
         establishment_id=school_class.establishment_id,
@@ -3965,106 +4701,129 @@ def create_homework(
         instructions=homework_data.instructions,
         deadline=homework_data.deadline
     )
+
     db.add(new_homework)
+
     try:
         db.commit()
         db.refresh(new_homework)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not create homework.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not create homework."
+        )
+
     return new_homework
 
 
+# =========================
+# GET ALL HOMEWORKS
+# =========================
+
 @app.get("/homeworks", response_model=list[HomeworkResponse])
-def get_homeworks(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_homeworks(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    if role not in ["admin", "super_admin", "teacher", "student", "parent"]:
+    if role not in [
+        "admin", "super_admin", "teacher", "student", "parent"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     query = db.query(Homework)
 
     if role == "admin":
-        query = query.filter(Homework.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Homework.class_id)
-                & (Schedule.subject_id == Homework.subject_id)
-            )
-            .join(
-                SchoolClass,
-                SchoolClass.id == Homework.class_id
-            )
-            .join(
-                Subject,
-                Subject.id == Homework.subject_id
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Homework.establishment_id == teacher.establishment_id,
-                SchoolClass.establishment_id == teacher.establishment_id,
-                Subject.establishment_id == teacher.establishment_id
-            )
-            .distinct()
-        )
-    elif role in ["student", "parent"]:
         query = query.filter(
-            Homework.class_id.in_(_homework_class_query(payload, db)),
             Homework.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _homework_teacher_query(query, teacher)
+
+    elif role in ["student", "parent"]:
+        visible_classes = _homework_class_query(payload, db)
+
+        if role == "student":
+            student = get_current_student(payload, db)
+            establishment_id = student.establishment_id
+        else:
+            parent = get_current_parent(payload, db)
+            establishment_id = parent.establishment_id
+
+        query = query.filter(
+            Homework.class_id.in_(visible_classes),
+            Homework.establishment_id == establishment_id
+        )
+
+    # Super Admin can see all schools.
     return query.order_by(Homework.deadline.asc()).all()
 
+
+# =========================
+# GET HOMEWORK BY ID
+# =========================
+
 @app.get("/homeworks/{homework_id}", response_model=HomeworkResponse)
-def get_homework(homework_id: int, token: str = Depends(security), db: Session = Depends(get_db)):
+def get_homework(
+    homework_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    if role not in ["admin", "super_admin", "teacher", "student", "parent"]:
+    if role not in [
+        "admin", "super_admin", "teacher", "student", "parent"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Homework).filter(Homework.id == homework_id)
+    query = db.query(Homework).filter(
+        Homework.id == homework_id
+    )
 
     if role == "admin":
-        query = query.filter(Homework.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Homework.class_id)
-                & (Schedule.subject_id == Homework.subject_id)
-            )
-            .join(
-                SchoolClass,
-                SchoolClass.id == Homework.class_id
-            )
-            .join(
-                Subject,
-                Subject.id == Homework.subject_id
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Homework.establishment_id == teacher.establishment_id,
-                SchoolClass.establishment_id == teacher.establishment_id,
-                Subject.establishment_id == teacher.establishment_id
-            )
-            .distinct()
-        )
-    elif role in ["student", "parent"]:
         query = query.filter(
-            Homework.class_id.in_(_homework_class_query(payload, db)),
             Homework.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _homework_teacher_query(query, teacher)
+
+    elif role in ["student", "parent"]:
+        visible_classes = _homework_class_query(payload, db)
+
+        if role == "student":
+            student = get_current_student(payload, db)
+            establishment_id = student.establishment_id
+        else:
+            parent = get_current_parent(payload, db)
+            establishment_id = parent.establishment_id
+
+        query = query.filter(
+            Homework.class_id.in_(visible_classes),
+            Homework.establishment_id == establishment_id
+        )
+
     homework = query.first()
+
     if homework is None:
-        raise HTTPException(status_code=404, detail="Homework not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Homework not found."
+        )
+
     return homework
+
+
+# =========================
+# UPDATE HOMEWORK
+# =========================
 
 @app.put("/homeworks/{homework_id}", response_model=HomeworkResponse)
 def update_homework(
@@ -4080,32 +4839,32 @@ def update_homework(
         raise HTTPException(status_code=403, detail="Access denied.")
 
     teacher = get_current_teacher(payload, db) if role == "teacher" else None
-    query = db.query(Homework).filter(Homework.id == homework_id)
+
+    query = db.query(Homework).filter(
+        Homework.id == homework_id
+    )
 
     if role == "admin":
-        query = query.filter(Homework.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Homework.class_id)
-                & (Schedule.subject_id == Homework.subject_id)
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Homework.establishment_id == teacher.establishment_id
-            )
-            .distinct()
+        query = query.filter(
+            Homework.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        query = _homework_teacher_query(query, teacher)
+
     homework = query.first()
+
     if homework is None:
-        raise HTTPException(status_code=404, detail="Homework not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Homework not found."
+        )
 
     school_class = db.query(SchoolClass).filter(
         SchoolClass.id == homework_data.class_id,
         SchoolClass.establishment_id == homework.establishment_id
     ).first()
+
     subject = db.query(Subject).filter(
         Subject.id == homework_data.subject_id,
         Subject.establishment_id == homework.establishment_id
@@ -4131,14 +4890,25 @@ def update_homework(
     homework.instructions = homework_data.instructions
     homework.deadline = homework_data.deadline
 
+    if role == "teacher":
+        homework.teacher_id = teacher.id
+
     try:
         db.commit()
         db.refresh(homework)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not update homework.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not update homework."
+        )
 
     return homework
+
+
+# =========================
+# DELETE HOMEWORK
+# =========================
 
 @app.delete("/homeworks/{homework_id}")
 def delete_homework(
@@ -4152,37 +4922,69 @@ def delete_homework(
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Homework).filter(Homework.id == homework_id)
+    query = db.query(Homework).filter(
+        Homework.id == homework_id
+    )
 
     if role == "admin":
-        query = query.filter(Homework.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Homework.class_id)
-                & (Schedule.subject_id == Homework.subject_id)
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Homework.establishment_id == teacher.establishment_id
-            )
-            .distinct()
+        query = query.filter(
+            Homework.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _homework_teacher_query(query, teacher)
+
     homework = query.first()
+
     if homework is None:
-        raise HTTPException(status_code=404, detail="Homework not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Homework not found."
+        )
 
     db.delete(homework)
+
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not delete homework.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not delete homework."
+        )
 
     return {"message": "Homework deleted successfully."}
+
+
+# =========================
+# ASSESSMENTS HELPERS
+# =========================
+
+def _assessment_teacher_query(query, teacher: Teacher):
+    """Restrict a teacher to their assigned class/subject assessments."""
+    return (
+        query
+        .join(
+            Schedule,
+            (Schedule.class_id == Assessment.class_id)
+            & (Schedule.subject_id == Assessment.subject_id)
+        )
+        .join(SchoolClass, SchoolClass.id == Assessment.class_id)
+        .join(Subject, Subject.id == Assessment.subject_id)
+        .filter(
+            Schedule.teacher_id == teacher.id,
+            Assessment.establishment_id == teacher.establishment_id,
+            SchoolClass.establishment_id == teacher.establishment_id,
+            Subject.establishment_id == teacher.establishment_id
+        )
+        .distinct()
+    )
+
+
+# =========================
+# CREATE ASSESSMENT
+# =========================
 
 @app.post("/assessments", response_model=AssessmentResponse, status_code=201)
 def create_assessment(
@@ -4192,35 +4994,66 @@ def create_assessment(
 ):
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
+
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    allowed_types = ["control", "exam", "oral"]
-    if assessment_data.assessment_type.lower() not in allowed_types:
-        raise HTTPException(status_code=400, detail="assessment_type must be control, exam or oral.")
+    assessment_type = (
+        assessment_data.assessment_type.strip().lower()
+        if assessment_data.assessment_type
+        else ""
+    )
 
-    school_class = db.query(SchoolClass).filter(SchoolClass.id == assessment_data.class_id).first()
+    if assessment_type not in ["control", "exam", "oral"]:
+        raise HTTPException(
+            status_code=400,
+            detail="assessment_type must be control, exam or oral."
+        )
+
+    school_class = db.query(SchoolClass).filter(
+        SchoolClass.id == assessment_data.class_id
+    ).first()
+
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
-    if role == "admin" and school_class.establishment_id != payload.get("establishment_id"):
-        raise HTTPException(status_code=403, detail="You cannot schedule an assessment for another establishment.")
+
+    if (
+        role == "admin"
+        and school_class.establishment_id != payload.get("establishment_id")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot schedule an assessment for another establishment."
+        )
 
     subject = db.query(Subject).filter(
         Subject.id == assessment_data.subject_id,
         Subject.establishment_id == school_class.establishment_id
     ).first()
+
     if subject is None:
-        raise HTTPException(status_code=404, detail="Subject not found in this establishment.")
+        raise HTTPException(
+            status_code=404,
+            detail="Subject not found in this establishment."
+        )
+
+    teacher_id = None
 
     if role == "teacher":
         teacher = get_current_teacher(payload, db)
-        if teacher.establishment_id != school_class.establishment_id or not _teacher_has_class_subject(
-            db, teacher, school_class.id, subject.id
+
+        if (
+            teacher.establishment_id != school_class.establishment_id
+            or not _teacher_has_class_subject(
+                db, teacher, school_class.id, subject.id
+            )
         ):
-            raise HTTPException(status_code=403, detail="You are not assigned to this class and subject.")
+            raise HTTPException(
+                status_code=403,
+                detail="You are not assigned to this class and subject."
+            )
+
         teacher_id = teacher.id
-    else:
-        teacher_id = None
 
     new_assessment = Assessment(
         establishment_id=school_class.establishment_id,
@@ -4228,54 +5061,76 @@ def create_assessment(
         subject_id=subject.id,
         teacher_id=teacher_id,
         title=assessment_data.title,
-        assessment_type=assessment_data.assessment_type.lower(),
+        assessment_type=assessment_type,
         scheduled_at=assessment_data.scheduled_at,
         duration_minutes=assessment_data.duration_minutes,
         description=assessment_data.description
     )
+
     db.add(new_assessment)
+
     try:
         db.commit()
         db.refresh(new_assessment)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not create assessment.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not create assessment."
+        )
+
     return new_assessment
 
 
+# =========================
+# GET ALL ASSESSMENTS
+# =========================
+
 @app.get("/assessments", response_model=list[AssessmentResponse])
-def get_assessments(token: str = Depends(security), db: Session = Depends(get_db)):
+def get_assessments(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    if role not in ["admin", "super_admin", "teacher", "student", "parent"]:
+    if role not in [
+        "admin", "super_admin", "teacher", "student", "parent"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     query = db.query(Assessment)
 
     if role == "admin":
-        query = query.filter(Assessment.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Assessment.class_id)
-                & (Schedule.subject_id == Assessment.subject_id)
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Assessment.establishment_id == teacher.establishment_id
-            )
-            .distinct()
-        )
-    elif role in ["student", "parent"]:
         query = query.filter(
-            Assessment.class_id.in_(_homework_class_query(payload, db)),
             Assessment.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _assessment_teacher_query(query, teacher)
+
+    elif role in ["student", "parent"]:
+        visible_classes = _homework_class_query(payload, db)
+
+        if role == "student":
+            student = get_current_student(payload, db)
+            establishment_id = student.establishment_id
+        else:
+            parent = get_current_parent(payload, db)
+            establishment_id = parent.establishment_id
+
+        query = query.filter(
+            Assessment.class_id.in_(visible_classes),
+            Assessment.establishment_id == establishment_id
+        )
+
     return query.order_by(Assessment.scheduled_at.asc()).all()
+
+
+# =========================
+# GET ASSESSMENT BY ID
+# =========================
 
 @app.get("/assessments/{assessment_id}", response_model=AssessmentResponse)
 def get_assessment(
@@ -4286,47 +5141,53 @@ def get_assessment(
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    if role not in ["admin", "super_admin", "teacher", "student", "parent"]:
+    if role not in [
+        "admin", "super_admin", "teacher", "student", "parent"
+    ]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Assessment).filter(Assessment.id == assessment_id)
+    query = db.query(Assessment).filter(
+        Assessment.id == assessment_id
+    )
 
     if role == "admin":
-        query = query.filter(Assessment.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Assessment.class_id)
-                & (Schedule.subject_id == Assessment.subject_id)
-            )
-            .join(
-                SchoolClass,
-                SchoolClass.id == Assessment.class_id
-            )
-            .join(
-                Subject,
-                Subject.id == Assessment.subject_id
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Assessment.establishment_id == teacher.establishment_id,
-                SchoolClass.establishment_id == teacher.establishment_id,
-                Subject.establishment_id == teacher.establishment_id
-            )
-            .distinct()
-        )
-    elif role in ["student", "parent"]:
         query = query.filter(
-            Assessment.class_id.in_(_homework_class_query(payload, db)),
             Assessment.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _assessment_teacher_query(query, teacher)
+
+    elif role in ["student", "parent"]:
+        visible_classes = _homework_class_query(payload, db)
+
+        if role == "student":
+            student = get_current_student(payload, db)
+            establishment_id = student.establishment_id
+        else:
+            parent = get_current_parent(payload, db)
+            establishment_id = parent.establishment_id
+
+        query = query.filter(
+            Assessment.class_id.in_(visible_classes),
+            Assessment.establishment_id == establishment_id
+        )
+
     assessment = query.first()
+
     if assessment is None:
-        raise HTTPException(status_code=404, detail="Assessment not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Assessment not found."
+        )
+
     return assessment
+
+
+# =========================
+# UPDATE ASSESSMENT
+# =========================
 
 @app.put("/assessments/{assessment_id}", response_model=AssessmentResponse)
 def update_assessment(
@@ -4341,39 +5202,45 @@ def update_assessment(
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    if assessment_data.assessment_type.lower() not in ["control", "exam", "oral"]:
+    assessment_type = (
+        assessment_data.assessment_type.strip().lower()
+        if assessment_data.assessment_type
+        else ""
+    )
+
+    if assessment_type not in ["control", "exam", "oral"]:
         raise HTTPException(
             status_code=400,
             detail="assessment_type must be control, exam or oral."
         )
 
     teacher = get_current_teacher(payload, db) if role == "teacher" else None
-    query = db.query(Assessment).filter(Assessment.id == assessment_id)
+
+    query = db.query(Assessment).filter(
+        Assessment.id == assessment_id
+    )
 
     if role == "admin":
-        query = query.filter(Assessment.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Assessment.class_id)
-                & (Schedule.subject_id == Assessment.subject_id)
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Assessment.establishment_id == teacher.establishment_id
-            )
-            .distinct()
+        query = query.filter(
+            Assessment.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        query = _assessment_teacher_query(query, teacher)
+
     assessment = query.first()
+
     if assessment is None:
-        raise HTTPException(status_code=404, detail="Assessment not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Assessment not found."
+        )
 
     school_class = db.query(SchoolClass).filter(
         SchoolClass.id == assessment_data.class_id,
         SchoolClass.establishment_id == assessment.establishment_id
     ).first()
+
     subject = db.query(Subject).filter(
         Subject.id == assessment_data.subject_id,
         Subject.establishment_id == assessment.establishment_id
@@ -4396,19 +5263,30 @@ def update_assessment(
     assessment.class_id = school_class.id
     assessment.subject_id = subject.id
     assessment.title = assessment_data.title
-    assessment.assessment_type = assessment_data.assessment_type.lower()
+    assessment.assessment_type = assessment_type
     assessment.scheduled_at = assessment_data.scheduled_at
     assessment.duration_minutes = assessment_data.duration_minutes
     assessment.description = assessment_data.description
+
+    if role == "teacher":
+        assessment.teacher_id = teacher.id
 
     try:
         db.commit()
         db.refresh(assessment)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not update assessment.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not update assessment."
+        )
 
     return assessment
+
+
+# =========================
+# DELETE ASSESSMENT
+# =========================
 
 @app.delete("/assessments/{assessment_id}")
 def delete_assessment(
@@ -4422,37 +5300,44 @@ def delete_assessment(
     if role not in ["admin", "super_admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    query = db.query(Assessment).filter(Assessment.id == assessment_id)
+    query = db.query(Assessment).filter(
+        Assessment.id == assessment_id
+    )
 
     if role == "admin":
-        query = query.filter(Assessment.establishment_id == payload.get("establishment_id"))
-    elif role == "teacher":
-        teacher = get_current_teacher(payload, db)
-        query = (
-            query.join(
-                Schedule,
-                (Schedule.class_id == Assessment.class_id)
-                & (Schedule.subject_id == Assessment.subject_id)
-            )
-            .filter(
-                Schedule.teacher_id == teacher.id,
-                Assessment.establishment_id == teacher.establishment_id
-            )
-            .distinct()
+        query = query.filter(
+            Assessment.establishment_id == payload.get("establishment_id")
         )
 
+    elif role == "teacher":
+        teacher = get_current_teacher(payload, db)
+        query = _assessment_teacher_query(query, teacher)
+
     assessment = query.first()
+
     if assessment is None:
-        raise HTTPException(status_code=404, detail="Assessment not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Assessment not found."
+        )
 
     db.delete(assessment)
+
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Could not delete assessment.")
+        raise HTTPException(
+            status_code=409,
+            detail="Could not delete assessment."
+        )
 
     return {"message": "Assessment deleted successfully."}
+
+
+# =========================
+# CALENDAR
+# =========================
 
 @app.get("/calendar")
 def get_calendar_events(
@@ -4466,21 +5351,37 @@ def get_calendar_events(
     payload = get_authenticated_payload(token, db)
     role = payload.get("role")
 
-    allowed_roles = ["admin", "super_admin", "teacher", "student", "parent"]
+    allowed_roles = [
+        "admin", "super_admin", "teacher", "student", "parent"
+    ]
+
     if role not in allowed_roles:
         raise HTTPException(status_code=403, detail="Access denied.")
 
     visible_class_ids = None
     current_teacher = None
+    establishment_id = payload.get("establishment_id")
 
     if role == "teacher":
         current_teacher = get_current_teacher(payload, db)
-    elif role in ["student", "parent"]:
+        establishment_id = current_teacher.establishment_id
+
+    elif role == "student":
+        student = get_current_student(payload, db)
+        establishment_id = student.establishment_id
+        visible_class_ids = _homework_class_query(payload, db)
+
+    elif role == "parent":
+        parent = get_current_parent(payload, db)
+        establishment_id = parent.establishment_id
         visible_class_ids = _homework_class_query(payload, db)
 
     events = []
 
-    # ----- Weekly class schedules -----
+    # -------------------------
+    # WEEKLY CLASS SCHEDULES
+    # -------------------------
+
     schedule_query = (
         db.query(Schedule, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Schedule.class_id == SchoolClass.id)
@@ -4490,22 +5391,22 @@ def get_calendar_events(
 
     if role == "admin":
         schedule_query = schedule_query.filter(
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     elif role == "teacher":
         schedule_query = schedule_query.filter(
             Schedule.teacher_id == current_teacher.id,
-            SchoolClass.establishment_id == current_teacher.establishment_id,
-            Subject.establishment_id == current_teacher.establishment_id
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     elif role in ["student", "parent"]:
         schedule_query = schedule_query.filter(
             Schedule.class_id.in_(visible_class_ids),
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     for schedule, school_class, subject, teacher in schedule_query.all():
@@ -4523,11 +5424,15 @@ def get_calendar_events(
             "subject_name": subject.name,
             "teacher_id": teacher.id if teacher else None,
             "teacher_name": (
-                f"{teacher.first_name} {teacher.last_name}" if teacher else None
+                f"{teacher.first_name} {teacher.last_name}"
+                if teacher else None
             )
         })
 
-    # ----- Homework deadlines -----
+    # -------------------------
+    # HOMEWORK DEADLINES
+    # -------------------------
+
     homework_query = (
         db.query(Homework, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Homework.class_id == SchoolClass.id)
@@ -4537,23 +5442,24 @@ def get_calendar_events(
 
     if role == "admin":
         homework_query = homework_query.filter(
-            Homework.establishment_id == payload.get("establishment_id"),
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            Homework.establishment_id == establishment_id,
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     elif role == "teacher":
         homework_query = (
-            homework_query.join(
+            homework_query
+            .join(
                 Schedule,
                 (Schedule.class_id == Homework.class_id)
                 & (Schedule.subject_id == Homework.subject_id)
             )
             .filter(
                 Schedule.teacher_id == current_teacher.id,
-                Homework.establishment_id == current_teacher.establishment_id,
-                SchoolClass.establishment_id == current_teacher.establishment_id,
-                Subject.establishment_id == current_teacher.establishment_id
+                Homework.establishment_id == establishment_id,
+                SchoolClass.establishment_id == establishment_id,
+                Subject.establishment_id == establishment_id
             )
             .distinct()
         )
@@ -4561,9 +5467,9 @@ def get_calendar_events(
     elif role in ["student", "parent"]:
         homework_query = homework_query.filter(
             Homework.class_id.in_(visible_class_ids),
-            Homework.establishment_id == payload.get("establishment_id"),
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            Homework.establishment_id == establishment_id,
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     for homework, school_class, subject, teacher in homework_query.all():
@@ -4572,14 +5478,17 @@ def get_calendar_events(
             "event_type": "homework",
             "title": homework.title,
             "event_date": (
-                homework.deadline.isoformat() if homework.deadline else None
+                homework.deadline.isoformat()
+                if homework.deadline else None
             ),
             "deadline": (
-                homework.deadline.isoformat() if homework.deadline else None
+                homework.deadline.isoformat()
+                if homework.deadline else None
             ),
             "instructions": homework.instructions,
             "assigned_at": (
-                homework.assigned_at.isoformat() if homework.assigned_at else None
+                homework.assigned_at.isoformat()
+                if getattr(homework, "assigned_at", None) else None
             ),
             "class_id": school_class.id,
             "class_name": school_class.name,
@@ -4587,11 +5496,15 @@ def get_calendar_events(
             "subject_name": subject.name,
             "teacher_id": teacher.id if teacher else None,
             "teacher_name": (
-                f"{teacher.first_name} {teacher.last_name}" if teacher else None
+                f"{teacher.first_name} {teacher.last_name}"
+                if teacher else None
             )
         })
 
-    # ----- Controls, exams and orals -----
+    # -------------------------
+    # ASSESSMENTS
+    # -------------------------
+
     assessment_query = (
         db.query(Assessment, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Assessment.class_id == SchoolClass.id)
@@ -4601,23 +5514,24 @@ def get_calendar_events(
 
     if role == "admin":
         assessment_query = assessment_query.filter(
-            Assessment.establishment_id == payload.get("establishment_id"),
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            Assessment.establishment_id == establishment_id,
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     elif role == "teacher":
         assessment_query = (
-            assessment_query.join(
+            assessment_query
+            .join(
                 Schedule,
                 (Schedule.class_id == Assessment.class_id)
                 & (Schedule.subject_id == Assessment.subject_id)
             )
             .filter(
                 Schedule.teacher_id == current_teacher.id,
-                Assessment.establishment_id == current_teacher.establishment_id,
-                SchoolClass.establishment_id == current_teacher.establishment_id,
-                Subject.establishment_id == current_teacher.establishment_id
+                Assessment.establishment_id == establishment_id,
+                SchoolClass.establishment_id == establishment_id,
+                Subject.establishment_id == establishment_id
             )
             .distinct()
         )
@@ -4625,9 +5539,9 @@ def get_calendar_events(
     elif role in ["student", "parent"]:
         assessment_query = assessment_query.filter(
             Assessment.class_id.in_(visible_class_ids),
-            Assessment.establishment_id == payload.get("establishment_id"),
-            SchoolClass.establishment_id == payload.get("establishment_id"),
-            Subject.establishment_id == payload.get("establishment_id")
+            Assessment.establishment_id == establishment_id,
+            SchoolClass.establishment_id == establishment_id,
+            Subject.establishment_id == establishment_id
         )
 
     for assessment, school_class, subject, teacher in assessment_query.all():
@@ -4652,12 +5566,515 @@ def get_calendar_events(
             "subject_name": subject.name,
             "teacher_id": teacher.id if teacher else None,
             "teacher_name": (
-                f"{teacher.first_name} {teacher.last_name}" if teacher else None
+                f"{teacher.first_name} {teacher.last_name}"
+                if teacher else None
             )
         })
 
-    # Dated events are returned chronologically; weekly schedules remain
-    # available through their day_of_week and start_time fields.
+    # Dated events first in chronological order.
+    # Weekly schedules have no event_date.
     events.sort(key=lambda event: event["event_date"] or "")
 
     return {"events": events}
+
+
+# ============================================================
+# SCHOOL REGISTRATION
+# ============================================================
+
+@app.post("/register-school")
+def register_school(
+    data: RegistrationRequestCreate,
+    db: Session = Depends(get_db)
+):
+    email = str(data.email).strip().lower()
+    school_name = data.establishment_name.strip()
+    full_name = data.responsible_full_name.strip()
+    phone = data.phone.strip()
+
+    if not school_name or not full_name or not phone:
+        raise HTTPException(
+            status_code=400,
+            detail="Please complete all required fields."
+        )
+
+    # Check existing account email.
+    existing_user = db.query(User).filter(
+        User.email.ilike(email)
+    ).first()
+
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="This email is already registered."
+        )
+
+    # Check existing school name.
+    existing_school = db.query(Establishment).filter(
+        Establishment.name.ilike(school_name)
+    ).first()
+
+    if existing_school:
+        raise HTTPException(
+            status_code=409,
+            detail="This school is already registered."
+        )
+
+    # Prevent duplicate pending requests.
+    existing_request = db.query(RegistrationRequest).filter(
+        RegistrationRequest.email.ilike(email),
+        RegistrationRequest.status == "pending"
+    ).first()
+
+    if existing_request:
+        raise HTTPException(
+            status_code=409,
+            detail="A registration request with this email is already pending."
+        )
+
+    new_request = RegistrationRequest(
+        establishment_name=school_name,
+        responsible_full_name=full_name,
+        email=email,
+        phone=phone,
+        address=data.address.strip() if data.address else None,
+        notes=data.notes.strip() if data.notes else None,
+        status="pending"
+    )
+
+    db.add(new_request)
+
+    try:
+        db.commit()
+        db.refresh(new_request)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Could not submit this registration request."
+        )
+
+    # Notify Super Admin.
+    notification_sent = False
+    admin_email = os.getenv("SUPER_ADMIN_EMAIL")
+
+    if admin_email:
+        safe_school = html.escape(school_name)
+        safe_name = html.escape(full_name)
+        safe_email = html.escape(email)
+        safe_phone = html.escape(phone)
+        safe_address = html.escape(data.address or "Non renseignée")
+        safe_notes = html.escape(data.notes or "Aucune")
+
+        email_content = f"""
+        <div style="font-family:Arial,sans-serif;color:#292929;">
+            <h2 style="color:#e98236;">Nouvelle demande NEXORA</h2>
+            <p>Une nouvelle école souhaite rejoindre NEXORA.</p>
+            <p><strong>École :</strong> {safe_school}</p>
+            <p><strong>Responsable :</strong> {safe_name}</p>
+            <p><strong>Email :</strong> {safe_email}</p>
+            <p><strong>Téléphone :</strong> {safe_phone}</p>
+            <p><strong>Adresse :</strong> {safe_address}</p>
+            <p><strong>Notes :</strong> {safe_notes}</p>
+            <p><strong>Date :</strong> {new_request.created_at}</p>
+            <p>Connectez-vous à votre espace Super Admin
+            pour examiner cette demande.</p>
+        </div>
+        """
+
+        try:
+            send_email(
+                to=admin_email,
+                subject="Nouvelle demande d'inscription - NEXORA",
+                html_content=email_content
+            )
+            notification_sent = True
+        except Exception:
+            notification_sent = False
+
+    return {
+        "message": "Registration request submitted successfully.",
+        "request_id": new_request.id,
+        "status": new_request.status,
+        "notification_sent": notification_sent
+    }
+
+
+# ============================================================
+# SUPER ADMIN - LIST REGISTRATION REQUESTS
+# ============================================================
+
+@app.get(
+    "/super-admin/registration-requests",
+    response_model=list[RegistrationRequestResponse]
+)
+def get_registration_requests(
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin can view registration requests."
+        )
+
+    return (
+        db.query(RegistrationRequest)
+        .order_by(RegistrationRequest.created_at.desc())
+        .all()
+    )
+
+
+# ============================================================
+# SUPER ADMIN - ACCEPT REGISTRATION REQUEST
+# ============================================================
+
+@app.post("/super-admin/registration-requests/{request_id}/accept")
+def accept_registration_request(
+    request_id: int,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin can accept registration requests."
+        )
+
+    try:
+        registration = (
+            db.query(RegistrationRequest)
+            .filter(RegistrationRequest.id == request_id)
+            .with_for_update()
+            .first()
+        )
+
+        if registration is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Registration request not found."
+            )
+
+        if registration.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail="This request has already been reviewed."
+            )
+
+        email = registration.email.strip().lower()
+        school_name = registration.establishment_name.strip()
+
+        # Recheck duplicate account email.
+        if db.query(User).filter(User.email.ilike(email)).first():
+            raise HTTPException(
+                status_code=409,
+                detail="This email is already used by another account."
+            )
+
+        # Recheck duplicate school name.
+        if db.query(Establishment).filter(
+            Establishment.name.ilike(school_name)
+        ).first():
+            raise HTTPException(
+                status_code=409,
+                detail="This school name is already registered."
+            )
+
+        # Create the establishment.
+        establishment = Establishment(
+            name=school_name,
+            address=registration.address,
+            email=email,
+            phone=registration.phone
+        )
+
+        db.add(establishment)
+        db.flush()
+
+        # Create an inactive Admin account.
+        temporary_password = secrets.token_urlsafe(32)
+
+        admin_user = User(
+            establishment_id=establishment.id,
+            full_name=registration.responsible_full_name,
+            email=email,
+            password_hash=hash_password(temporary_password),
+            role="admin",
+            is_active=False
+        )
+
+        db.add(admin_user)
+        db.flush()
+
+        # Generate a one-time password setup token.
+        raw_token, token_hash = generate_password_setup_token()
+
+        setup_token = PasswordSetupToken(
+            user_id=admin_user.id,
+            token_hash=token_hash,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30)
+        )
+
+        db.add(setup_token)
+
+        registration.status = "accepted"
+        registration.reviewed_at = datetime.now(timezone.utc)
+        registration.reviewed_by_user_id = int(payload["sub"])
+        registration.establishment_id = establishment.id
+
+        db.commit()
+        db.refresh(establishment)
+        db.refresh(admin_user)
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not accept this registration request."
+        )
+
+    # Send the activation email after the database transaction.
+    frontend_url = os.getenv("FRONTEND_URL")
+
+    if not frontend_url:
+        return {
+            "message": "Request accepted, but FRONTEND_URL is not configured.",
+            "establishment_id": establishment.id,
+            "admin_user_id": admin_user.id,
+            "email_sent": False
+        }
+
+    setup_url = (
+        f"{frontend_url.rstrip('/')}/set-new-password"
+        f"?token={raw_token}"
+    )
+
+    safe_name = html.escape(admin_user.full_name)
+
+    email_content = f"""
+    <div style="font-family:Arial,sans-serif;color:#292929;">
+        <h2 style="color:#e98236;">Bienvenue chez NEXORA</h2>
+        <p>Bonjour {safe_name},</p>
+        <p>Votre demande d'inscription a été acceptée.</p>
+        <p>Pour activer votre compte administrateur,
+        veuillez définir votre mot de passe avec le lien ci-dessous.</p>
+        <p>
+            <a href="{html.escape(setup_url, quote=True)}"
+               style="background:#e98236;color:white;padding:12px 20px;
+               text-decoration:none;border-radius:6px;">
+               Définir mon mot de passe
+            </a>
+        </p>
+        <p>Ce lien expire dans 30 minutes et ne peut être utilisé qu'une fois.</p>
+    </div>
+    """
+
+    try:
+        send_email(
+            to=email,
+            subject="Votre inscription NEXORA est acceptée",
+            html_content=email_content
+        )
+        email_sent = True
+    except Exception:
+        email_sent = False
+
+    return {
+        "message": "Registration request accepted.",
+        "establishment_id": establishment.id,
+        "admin_user_id": admin_user.id,
+        "email_sent": email_sent
+    }
+
+
+# ============================================================
+# SUPER ADMIN - REJECT REGISTRATION REQUEST
+# ============================================================
+
+@app.post("/super-admin/registration-requests/{request_id}/reject")
+def reject_registration_request(
+    request_id: int,
+    data: RegistrationReject,
+    token: str = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin can reject registration requests."
+        )
+
+    try:
+        registration = (
+            db.query(RegistrationRequest)
+            .filter(RegistrationRequest.id == request_id)
+            .with_for_update()
+            .first()
+        )
+
+        if registration is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Registration request not found."
+            )
+
+        if registration.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail="This request has already been reviewed."
+            )
+
+        registration.status = "rejected"
+        registration.reviewed_at = datetime.now(timezone.utc)
+        registration.reviewed_by_user_id = int(payload["sub"])
+        registration.rejection_reason = (
+            data.reason.strip() if data.reason else None
+        )
+
+        db.commit()
+        db.refresh(registration)
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not reject this registration request."
+        )
+
+    # Notify the applicant.
+    email_sent = False
+    safe_name = html.escape(registration.responsible_full_name)
+
+    reason_html = ""
+
+    if registration.rejection_reason:
+        reason_html = (
+            "<p><strong>Motif :</strong> "
+            + html.escape(registration.rejection_reason)
+            + "</p>"
+        )
+
+    email_content = f"""
+    <div style="font-family:Arial,sans-serif;color:#292929;">
+        <h2 style="color:#e98236;">Demande NEXORA</h2>
+        <p>Bonjour {safe_name},</p>
+        <p>Après examen, votre demande d'inscription
+        n'a malheureusement pas été acceptée.</p>
+        {reason_html}
+        <p>Merci pour votre intérêt envers NEXORA.</p>
+    </div>
+    """
+
+    try:
+        send_email(
+            to=registration.email,
+            subject="Mise à jour de votre demande NEXORA",
+            html_content=email_content
+        )
+        email_sent = True
+    except Exception:
+        email_sent = False
+
+    return {
+        "message": "Registration request rejected.",
+        "status": registration.status,
+        "email_sent": email_sent
+    }
+
+
+# ============================================================
+# SET NEW PASSWORD - ACTIVATE ADMIN ACCOUNT
+# ============================================================
+
+@app.post("/set-new-password")
+def set_new_password(
+    data: PasswordSetupRequest,
+    db: Session = Depends(get_db)
+):
+    token_hash = hash_password_setup_token(data.token)
+
+    try:
+        setup_token = (
+            db.query(PasswordSetupToken)
+            .filter(PasswordSetupToken.token_hash == token_hash)
+            .with_for_update()
+            .first()
+        )
+
+        if setup_token is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid password setup link."
+            )
+
+        now = datetime.now(timezone.utc)
+
+        if setup_token.used_at is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="This password setup link has already been used."
+            )
+
+        if setup_token.expires_at <= now:
+            raise HTTPException(
+                status_code=400,
+                detail="This password setup link has expired."
+            )
+
+        user = db.query(User).filter(
+            User.id == setup_token.user_id
+        ).with_for_update().first()
+
+        if user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Account not found."
+            )
+
+        if user.is_active:
+            raise HTTPException(
+                status_code=409,
+                detail="This account is already activated."
+            )
+
+        # bcrypt supports passwords up to 72 bytes.
+        if len(data.new_password.encode("utf-8")) > 72:
+            raise HTTPException(
+                status_code=400,
+                detail="Password must not exceed 72 UTF-8 bytes."
+            )
+
+        user.password_hash = hash_password(data.new_password)
+        user.is_active = True
+        setup_token.used_at = now
+
+        db.commit()
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not activate the account."
+        )
+
+    return {
+        "message": "Password created successfully. Your account is now active."
+    }

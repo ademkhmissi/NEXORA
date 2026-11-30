@@ -1,4 +1,11 @@
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    EmailStr,
+    field_validator,
+    model_validator
+)
 from datetime import date, datetime
 
 
@@ -320,3 +327,77 @@ class AssessmentResponse(BaseModel):
     description: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+# =========================
+# REGISTRATION SCHEMAS
+# =========================
+
+class RegistrationRequestCreate(BaseModel):
+    establishment_name: str = Field(min_length=2, max_length=150)
+    responsible_full_name: str = Field(min_length=2, max_length=150)
+    email: EmailStr
+    phone: str = Field(min_length=6, max_length=30)
+    address: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("establishment_name", "responsible_full_name", "phone")
+    @classmethod
+    def validate_required_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("This field cannot be empty.")
+        return value
+
+    @field_validator("address", "notes")
+    @classmethod
+    def clean_optional_text(cls, value):
+        if value is not None:
+            value = value.strip()
+            return value or None
+        return value
+
+
+class RegistrationRequestResponse(BaseModel):
+    id: int
+    establishment_name: str
+    responsible_full_name: str
+    email: str
+    phone: str
+    address: str | None = None
+    notes: str | None = None
+    status: str
+    created_at: datetime | None = None
+    reviewed_at: datetime | None = None
+    rejection_reason: str | None = None
+    establishment_id: int | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RegistrationReject(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, value):
+        if value is not None:
+            value = value.strip()
+            return value or None
+        return value
+
+
+# =========================
+# PASSWORD SETUP SCHEMAS
+# =========================
+
+class PasswordSetupRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    new_password: str = Field(min_length=8, max_length=72)
+    confirm_password: str = Field(min_length=8, max_length=72)
+
+    @model_validator(mode="after")
+    def validate_password_confirmation(self):
+        if self.new_password != self.confirm_password:
+            raise ValueError("Passwords do not match.")
+        return self

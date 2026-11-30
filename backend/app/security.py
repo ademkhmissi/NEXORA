@@ -1,5 +1,7 @@
 import bcrypt
 import os
+import secrets
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -48,3 +50,31 @@ def decode_access_token(token: str):
         return payload
     except JWTError:
         return None
+
+# =========================
+# PASSWORD SETUP TOKEN
+# =========================
+
+def generate_password_setup_token():
+    """
+    Generate a secure random token.
+    Return the original token and its SHA-256 hash.
+    Only the hash should be stored in the database.
+    """
+    raw_token = secrets.token_urlsafe(32)
+
+    token_hash = hashlib.sha256(
+        raw_token.encode("utf-8")
+    ).hexdigest()
+
+    return raw_token, token_hash
+
+
+def hash_password_setup_token(token: str) -> str:
+    """
+    Hash a password setup token before searching
+    for it in the database.
+    """
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()

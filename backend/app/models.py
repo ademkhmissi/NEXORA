@@ -264,3 +264,62 @@ class Assessment(Base):
     duration_minutes = Column(Integer)
     description = Column(Text)
 
+
+class RegistrationRequest(Base):
+    __tablename__ = "registration_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    establishment_name = Column(String(150), nullable=False)
+    responsible_full_name = Column(String(150), nullable=False)
+    email = Column(String(150), nullable=False, index=True)
+    phone = Column(String(30), nullable=False)
+    address = Column(String(255))
+    notes = Column(Text)
+
+    status = Column(String(20), nullable=False, default="pending")
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+    reviewed_at = Column(DateTime(timezone=True))
+
+    reviewed_by_user_id = Column(
+        Integer,
+        ForeignKey("users.id"),
+        nullable=True
+    )
+
+    rejection_reason = Column(Text)
+
+    establishment_id = Column(
+        Integer,
+        ForeignKey("establishments.id"),
+        nullable=True
+    )
+
+
+class PasswordSetupToken(Base):
+    __tablename__ = "password_setup_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id"),
+        nullable=False,
+        index=True
+    )
+
+    # Store the token hash, never the original token
+    token_hash = Column(String(255), nullable=False, unique=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+    used_at = Column(DateTime(timezone=True), nullable=True)
