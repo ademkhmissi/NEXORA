@@ -98,6 +98,30 @@ def validate_schedule_conflict(
             detail="A lesson must last at least 1 hour."
         )
 
+    # Resolve the class establishment once. This keeps conflict checks
+    # inside the same school and prevents cross-establishment comparisons.
+    class_item = db.query(SchoolClass).filter(
+        SchoolClass.id == class_id
+    ).first()
+
+    if class_item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Class not found."
+        )
+
+    if teacher_id is not None:
+        teacher = db.query(Teacher).filter(
+            Teacher.id == teacher_id,
+            Teacher.establishment_id == class_item.establishment_id
+        ).first()
+
+        if teacher is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Teacher not found in this establishment."
+            )
+
     query = db.query(Schedule).filter(
         Schedule.day_of_week == day_of_week,
         Schedule.class_id == class_id
@@ -106,25 +130,20 @@ def validate_schedule_conflict(
     if exclude_schedule_id is not None:
         query = query.filter(Schedule.id != exclude_schedule_id)
 
-    existing_schedules = query.all()
-
-    for existing in existing_schedules:
+    for existing in query.all():
         if not existing.start_time or not existing.end_time:
             continue
 
-        existing_start = datetime.strptime(
-            existing.start_time, "%H:%M"
-        )
-        existing_end = datetime.strptime(
-            existing.end_time, "%H:%M"
-        )
+        try:
+            existing_start = datetime.strptime(existing.start_time, "%H:%M")
+            existing_end = datetime.strptime(existing.end_time, "%H:%M")
+        except (TypeError, ValueError):
+            # Ignore legacy rows with malformed time values rather than
+            # allowing one old record to make all schedule writes fail.
+            continue
 
-        existing_start_minutes = (
-            existing_start.hour * 60 + existing_start.minute
-        )
-        existing_end_minutes = (
-            existing_end.hour * 60 + existing_end.minute
-        )
+        existing_start_minutes = existing_start.hour * 60 + existing_start.minute
+        existing_end_minutes = existing_end.hour * 60 + existing_end.minute
 
         overlap = (
             start_minutes < existing_end_minutes
@@ -138,9 +157,13 @@ def validate_schedule_conflict(
             )
 
     if teacher_id is not None:
-        teacher_query = db.query(Schedule).filter(
+        teacher_query = db.query(Schedule).join(
+            SchoolClass,
+            Schedule.class_id == SchoolClass.id
+        ).filter(
             Schedule.day_of_week == day_of_week,
-            Schedule.teacher_id == teacher_id
+            Schedule.teacher_id == teacher_id,
+            SchoolClass.establishment_id == class_item.establishment_id
         )
 
         if exclude_schedule_id is not None:
@@ -152,19 +175,14 @@ def validate_schedule_conflict(
             if not existing.start_time or not existing.end_time:
                 continue
 
-            existing_start = datetime.strptime(
-                existing.start_time, "%H:%M"
-            )
-            existing_end = datetime.strptime(
-                existing.end_time, "%H:%M"
-            )
+            try:
+                existing_start = datetime.strptime(existing.start_time, "%H:%M")
+                existing_end = datetime.strptime(existing.end_time, "%H:%M")
+            except (TypeError, ValueError):
+                continue
 
-            existing_start_minutes = (
-                existing_start.hour * 60 + existing_start.minute
-            )
-            existing_end_minutes = (
-                existing_end.hour * 60 + existing_end.minute
-            )
+            existing_start_minutes = existing_start.hour * 60 + existing_start.minute
+            existing_end_minutes = existing_end.hour * 60 + existing_end.minute
 
             overlap = (
                 start_minutes < existing_end_minutes
@@ -572,6 +590,13 @@ def login(
             detail="Ce compte est désactivé."
         )
 
+    # bcrypt only supports passwords up to 72 UTF-8 bytes.
+    if len(login_data.password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Email ou mot de passe incorrect."
+        )
+
     if not verify_password(
         login_data.password,
         user.password_hash
@@ -833,6 +858,12 @@ def create_user(
 
     if db.query(User).filter(User.email == user.email).first():
         raise HTTPException(status_code=409, detail="Cet email est déjà utilisé.")
+
+    if len(user.password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must not exceed 72 UTF-8 bytes."
+        )
 
     new_user = User(
         establishment_id=user.establishment_id,
@@ -1433,7 +1464,7 @@ def create_teacher(
         establishment_id=establishment_id,
         first_name=teacher.first_name.strip(),
         last_name=teacher.last_name.strip(),
-        email=str(teacher.email).strip().lower()
+        email=str(teacher.email).strip().lower() if teacher.email else None
     )
 
     db.add(new_teacher)
@@ -1671,7 +1702,7 @@ def update_teacher(
 
     existing_teacher.first_name = teacher_data.first_name.strip()
     existing_teacher.last_name = teacher_data.last_name.strip()
-    existing_teacher.email = str(teacher_data.email).strip().lower()
+    existing_teacher.email = str(teacher_data.email).strip().lower() if teacher_data.email else None
 
     try:
         db.commit()
@@ -4320,7 +4351,7 @@ def get_payments(
             ParentStudent,
             ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent.id,
+            ParentStudent.parent_id == parent.parent_id,
             Student.establishment_id == parent.establishment_id
         )
 
@@ -4373,7 +4404,7 @@ def get_payment(
             ParentStudent,
             ParentStudent.student_id == Student.id
         ).filter(
-            ParentStudent.parent_id == parent.id,
+            ParentStudent.parent_id == parent.parent_id,
             Student.establishment_id == parent.establishment_id
         )
 
@@ -4577,7 +4608,7 @@ def _homework_class_query(payload: dict, db: Session):
             .join(ParentStudent, ParentStudent.student_id == Student.id)
             .join(SchoolClass, SchoolClass.id == Student.class_id)
             .filter(
-                ParentStudent.parent_id == parent.id,
+                ParentStudent.parent_id == parent.parent_id,
                 Student.establishment_id == parent.establishment_id,
                 SchoolClass.establishment_id == parent.establishment_id,
                 Student.class_id.isnot(None)
@@ -5386,7 +5417,14 @@ def get_calendar_events(
         db.query(Schedule, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Schedule.class_id == SchoolClass.id)
         .join(Subject, Schedule.subject_id == Subject.id)
-        .outerjoin(Teacher, Schedule.teacher_id == Teacher.id)
+        .outerjoin(
+            Teacher,
+            (Schedule.teacher_id == Teacher.id)
+            & (Teacher.establishment_id == SchoolClass.establishment_id)
+        )
+        .filter(
+            SchoolClass.establishment_id == Subject.establishment_id
+        )
     )
 
     if role == "admin":
@@ -5437,7 +5475,15 @@ def get_calendar_events(
         db.query(Homework, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Homework.class_id == SchoolClass.id)
         .join(Subject, Homework.subject_id == Subject.id)
-        .outerjoin(Teacher, Homework.teacher_id == Teacher.id)
+        .outerjoin(
+            Teacher,
+            (Homework.teacher_id == Teacher.id)
+            & (Teacher.establishment_id == SchoolClass.establishment_id)
+        )
+        .filter(
+            Homework.establishment_id == SchoolClass.establishment_id,
+            Homework.establishment_id == Subject.establishment_id
+        )
     )
 
     if role == "admin":
@@ -5509,7 +5555,15 @@ def get_calendar_events(
         db.query(Assessment, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Assessment.class_id == SchoolClass.id)
         .join(Subject, Assessment.subject_id == Subject.id)
-        .outerjoin(Teacher, Assessment.teacher_id == Teacher.id)
+        .outerjoin(
+            Teacher,
+            (Assessment.teacher_id == Teacher.id)
+            & (Teacher.establishment_id == SchoolClass.establishment_id)
+        )
+        .filter(
+            Assessment.establishment_id == SchoolClass.establishment_id,
+            Assessment.establishment_id == Subject.establishment_id
+        )
     )
 
     if role == "admin":
@@ -5607,6 +5661,16 @@ def register_school(
         raise HTTPException(
             status_code=409,
             detail="This email is already registered."
+        )
+
+    existing_establishment_email = db.query(Establishment).filter(
+        Establishment.email.ilike(email)
+    ).first()
+
+    if existing_establishment_email:
+        raise HTTPException(
+            status_code=409,
+            detail="This email is already used by an establishment."
         )
 
     # Check existing school name.
@@ -5775,6 +5839,14 @@ def accept_registration_request(
                 detail="This email is already used by another account."
             )
 
+        if db.query(Establishment).filter(
+            Establishment.email.ilike(email)
+        ).first():
+            raise HTTPException(
+                status_code=409,
+                detail="This email is already used by another establishment."
+            )
+
         # Recheck duplicate school name.
         if db.query(Establishment).filter(
             Establishment.name.ilike(school_name)
@@ -5833,6 +5905,13 @@ def accept_registration_request(
     except HTTPException:
         db.rollback()
         raise
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An account or establishment with this email or name already exists."
+        )
 
     except Exception:
         db.rollback()
@@ -6029,7 +6108,14 @@ def set_new_password(
                 detail="This password setup link has already been used."
             )
 
-        if setup_token.expires_at <= now:
+        expires_at = setup_token.expires_at
+
+        # Some existing databases may return a naive datetime even when
+        # the SQLAlchemy model declares timezone=True. Treat naive values as UTC.
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        if expires_at <= now:
             raise HTTPException(
                 status_code=400,
                 detail="This password setup link has expired."

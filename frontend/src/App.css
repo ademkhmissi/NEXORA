@@ -2810,3 +2810,52 @@ button {
     margin-bottom: 5px;
   }
 }
+
+
+/* NEXORA - USERS AND PARENTS MODULES */
+.users-parents-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.users-parents-table th {
+  text-align: left;
+  padding: 12px;
+  color: #6b625c;
+  background: #fff7ef;
+  border-bottom: 1px solid #f0dfd0;
+  font-size: 12px;
+}
+.users-parents-table td {
+  padding: 12px;
+  border-bottom: 1px solid #f3eee8;
+  font-size: 13px;
+}
+.users-parents-table .secondary-button {
+  padding: 7px 12px;
+  border: 1px solid #efd8c5;
+  border-radius: 8px;
+  background: #fff7ef;
+  color: #9b4d1e;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+}
+.users-parents-table .secondary-button:hover {
+  background: #ffecdc;
+}
+.module-container .profile-field select {
+  width: 100%;
+  padding: 13px 15px;
+  border: 1px solid #f0dfd0;
+  border-radius: 10px;
+  background: #faf7f2;
+  color: #292b35;
+  font-size: 14px;
+}
+@media (max-width: 768px) {
+  .users-parents-table th,
+  .users-parents-table td {
+    padding: 9px 7px;
+    font-size: 11px;
+  }
+}

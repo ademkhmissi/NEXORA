@@ -628,7 +628,7 @@ const logActivity = (type, title, description) => {
   const [formMessage, setFormMessage] = useState("");
 
   const emptyStudentForm = {
-    establishment_id: "1",
+    establishment_id: String(currentUser?.establishment_id ?? ""),
     first_name: "",
     last_name: "",
     birth_date: "",
@@ -652,7 +652,7 @@ const logActivity = (type, title, description) => {
   const [teacherFormMessage, setTeacherFormMessage] = useState("");
 
   const emptyTeacherForm = {
-    establishment_id: "1",
+    establishment_id: String(currentUser?.establishment_id ?? ""),
     first_name: "",
     last_name: "",
     email: "",
@@ -674,7 +674,7 @@ const logActivity = (type, title, description) => {
   const [classFormMessage, setClassFormMessage] = useState("");
 
   const emptyClassForm = {
-    establishment_id: "1",
+    establishment_id: String(currentUser?.establishment_id ?? ""),
     name: "",
     academic_year: "2026-2027",
   };
@@ -713,14 +713,272 @@ const [gradeForm, setGradeForm] = useState(emptyGradeForm);
   const [deletingSubjectId, setDeletingSubjectId] = useState(null);
   const [editingSubjectId, setEditingSubjectId] = useState(null);
   const [subjectFormMessage, setSubjectFormMessage] = useState("");
-  const emptySubjectForm = { establishment_id: "1", name: "" };
+  const emptySubjectForm = { establishment_id: String(currentUser?.establishment_id ?? ""), name: "" };
   const [subjectForm, setSubjectForm] = useState(emptySubjectForm);
 
   
 
+// =========================
+// USERS AND PARENTS MANAGEMENT
+// =========================
+const [users, setUsers] = useState([]);
+const [parents, setParents] = useState([]);
+const [usersLoading, setUsersLoading] = useState(false);
+const [parentsLoading, setParentsLoading] = useState(false);
+const [usersMessage, setUsersMessage] = useState("");
+const [parentsMessage, setParentsMessage] = useState("");
+const [editingUserId, setEditingUserId] = useState(null);
+const [editingParentId, setEditingParentId] = useState(null);
+const [userForm, setUserForm] = useState({
+  establishment_id: String(currentUser?.establishment_id ?? ""),
+  full_name: "",
+  email: "",
+  password: "",
+  role: "student",
+  parent_id: "",
+  student_id: "",
+  teacher_id: "",
+  is_active: true,
+});
+const [parentForm, setParentForm] = useState({
+  establishment_id: String(currentUser?.establishment_id ?? ""),
+  full_name: "",
+  phone: "",
+  email: "",
+});
+const [parentLinkForm, setParentLinkForm] = useState({
+  parent_id: "",
+  student_id: "",
+});
+
+useEffect(() => {
+  if (!currentUser) return;
+  setUserForm((previous) => ({
+    ...previous,
+    establishment_id: String(currentUser.establishment_id ?? ""),
+  }));
+  setParentForm((previous) => ({
+    ...previous,
+    establishment_id: String(currentUser.establishment_id ?? ""),
+  }));
+}, [currentUser]);
+
+const fetchUsers = async () => {
+  setUsersLoading(true);
+  setUsersMessage("");
+  try {
+    const response = await apiFetch("/users");
+    const data = await response.json().catch(() => []);
+    if (!response.ok) throw new Error(data.detail || "Unable to load users.");
+    setUsers(Array.isArray(data) ? data : []);
+  } catch (error) {
+    setUsersMessage(error.message || "Unable to load users.");
+  } finally {
+    setUsersLoading(false);
+  }
+};
+
+const fetchParents = async () => {
+  setParentsLoading(true);
+  setParentsMessage("");
+  try {
+    const response = await apiFetch("/parents");
+    const data = await response.json().catch(() => []);
+    if (!response.ok) throw new Error(data.detail || "Unable to load parents.");
+    setParents(Array.isArray(data) ? data : []);
+  } catch (error) {
+    setParentsMessage(error.message || "Unable to load parents.");
+  } finally {
+    setParentsLoading(false);
+  }
+};
+
+const handleUserSubmit = async (event) => {
+  event.preventDefault();
+  setUsersMessage("");
+  const role = userForm.role;
+  const payload = {
+    establishment_id: Number(userForm.establishment_id),
+    full_name: userForm.full_name.trim(),
+    email: userForm.email.trim().toLowerCase(),
+    role,
+    parent_id: role === "parent" ? Number(userForm.parent_id) : null,
+    student_id: role === "student" ? Number(userForm.student_id) : null,
+    teacher_id: role === "teacher" ? Number(userForm.teacher_id) : null,
+  };
+
+  if (!payload.establishment_id || !payload.full_name || !payload.email) {
+    setUsersMessage("Complete all required fields.");
+    return;
+  }
+  if (role === "parent" && !payload.parent_id) {
+    setUsersMessage("Select the parent record linked to this account.");
+    return;
+  }
+  if (role === "student" && !payload.student_id) {
+    setUsersMessage("Select the student record linked to this account.");
+    return;
+  }
+  if (role === "teacher" && !payload.teacher_id) {
+    setUsersMessage("Select the teacher record linked to this account.");
+    return;
+  }
+  if (!editingUserId && !userForm.password) {
+    setUsersMessage("Password is required for a new account.");
+    return;
+  }
+
+  try {
+    const body = editingUserId
+      ? { ...payload, is_active: Boolean(userForm.is_active) }
+      : { ...payload, password: userForm.password };
+
+    const response = await apiFetch(
+      editingUserId ? `/users/${editingUserId}` : "/users",
+      {
+        method: editingUserId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Unable to save user.");
+
+    setUsersMessage(editingUserId ? "User updated successfully." : "User created successfully.");
+    setEditingUserId(null);
+    setUserForm({
+      establishment_id: String(currentUser?.establishment_id ?? ""),
+      full_name: "", email: "", password: "", role: "student",
+      parent_id: "", student_id: "", teacher_id: "", is_active: true,
+    });
+    await fetchUsers();
+  } catch (error) {
+    setUsersMessage(error.message || "Unable to save user.");
+  }
+};
+
+const startEditUser = (user) => {
+  setEditingUserId(user.id);
+  setUserForm({
+    establishment_id: String(user.establishment_id ?? ""),
+    full_name: user.full_name || "",
+    email: user.email || "",
+    password: "",
+    role: user.role || "student",
+    parent_id: user.parent_id ? String(user.parent_id) : "",
+    student_id: user.student_id ? String(user.student_id) : "",
+    teacher_id: user.teacher_id ? String(user.teacher_id) : "",
+    is_active: Boolean(user.is_active),
+  });
+  setUsersMessage("");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+};
+
+const handleDeleteUser = async (id) => {
+  if (!window.confirm("Delete this user account?")) return;
+  setUsersMessage("");
+  try {
+    const response = await apiFetch(`/users/${id}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Unable to delete user.");
+    setUsersMessage("User deleted successfully.");
+    await fetchUsers();
+  } catch (error) {
+    setUsersMessage(error.message || "Unable to delete user.");
+  }
+};
+
+const handleParentSubmit = async (event) => {
+  event.preventDefault();
+  setParentsMessage("");
+  const payload = {
+    establishment_id: Number(parentForm.establishment_id),
+    full_name: parentForm.full_name.trim(),
+    phone: parentForm.phone.trim() || null,
+    email: parentForm.email.trim().toLowerCase() || null,
+  };
+  if (!payload.establishment_id || !payload.full_name) {
+    setParentsMessage("School ID and parent full name are required.");
+    return;
+  }
+  try {
+    const response = await apiFetch(
+      editingParentId ? `/parents/${editingParentId}` : "/parents",
+      {
+        method: editingParentId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Unable to save parent.");
+    setParentsMessage(editingParentId ? "Parent updated successfully." : "Parent created successfully.");
+    setEditingParentId(null);
+    setParentForm({
+      establishment_id: String(currentUser?.establishment_id ?? ""),
+      full_name: "", phone: "", email: "",
+    });
+    await fetchParents();
+  } catch (error) {
+    setParentsMessage(error.message || "Unable to save parent.");
+  }
+};
+
+const startEditParent = (parent) => {
+  setEditingParentId(parent.id);
+  setParentForm({
+    establishment_id: String(parent.establishment_id ?? ""),
+    full_name: parent.full_name || "",
+    phone: parent.phone || "",
+    email: parent.email || "",
+  });
+  setParentsMessage("");
+};
+
+const handleDeleteParent = async (id) => {
+  if (!window.confirm("Delete this parent record?")) return;
+  setParentsMessage("");
+  try {
+    const response = await apiFetch(`/parents/${id}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Unable to delete parent.");
+    setParentsMessage("Parent deleted successfully.");
+    await fetchParents();
+  } catch (error) {
+    setParentsMessage(error.message || "Unable to delete parent.");
+  }
+};
+
+const handleParentStudentLink = async (event) => {
+  event.preventDefault();
+  setParentsMessage("");
+  if (!parentLinkForm.parent_id || !parentLinkForm.student_id) {
+    setParentsMessage("Choose both a parent and a student.");
+    return;
+  }
+  try {
+    const response = await apiFetch("/parent-students", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        parent_id: Number(parentLinkForm.parent_id),
+        student_id: Number(parentLinkForm.student_id),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Unable to link parent and student.");
+    setParentsMessage("Parent linked to student successfully.");
+    setParentLinkForm({ parent_id: "", student_id: "" });
+  } catch (error) {
+    setParentsMessage(error.message || "Unable to link parent and student.");
+  }
+};
+
 const allMenuItems = [
   { name: "Dashboard", icon: "⌂" },
   { name: "Demandes d'inscription", icon: "📩" },
+  { name: "Users", icon: "♙" },
+  { name: "Parents", icon: "♧" },
   { name: "Students", icon: "♙" },
   { name: "Teachers", icon: "♧" },
   { name: "Classes", icon: "▤" },
@@ -738,31 +996,32 @@ const allMenuItems = [
 const roleMenuAccess = {
   super_admin: [
     "Dashboard",
+    "My Profile", "Settings",
     "Demandes d'inscription",
-    "Students", "Teachers", "Classes",
+    "Users", "Parents", "Students", "Teachers", "Classes",
     "Subjects", "Grades", "Attendance", "Schedules",
     "Homeworks", "Assessments", "Calendar", "Fees & Payments",
   ],
 
   admin: [
-    "Dashboard", "Students", "Teachers", "Classes",
+    "Dashboard", "My Profile", "Settings", "Users", "Parents", "Students", "Teachers", "Classes",
     "Subjects", "Grades", "Attendance", "Schedules",
     "Homeworks", "Assessments", "Calendar", "Fees & Payments",
   ],
 
   teacher: [
-    "Dashboard", "Students", "Classes", "Subjects",
+    "Dashboard", "My Profile", "Settings", "Students", "Classes", "Subjects",
     "Grades", "Attendance", "Schedules",
     "Homeworks", "Assessments", "Calendar",
   ],
 
   student: [
-    "Dashboard", "Grades", "Attendance",
+    "Dashboard", "My Profile", "Settings", "Grades", "Attendance",
     "Schedules", "Homeworks", "Assessments", "Calendar",
   ],
 
   parent: [
-    "Dashboard", "Grades", "Attendance",
+    "Dashboard", "My Profile", "Settings", "Grades", "Attendance",
     "Schedules", "Homeworks", "Assessments", "Calendar",
   ],
 };
@@ -829,12 +1088,25 @@ const [editingFeeId, setEditingFeeId] = useState(null);
 const [feeFormMessage, setFeeFormMessage] = useState("");
 
 const emptyFeeForm = {
-  establishment_id: "1",
+  establishment_id: String(currentUser?.establishment_id ?? ""),
   name: "",
   amount: "",
 };
 
 const [feeForm, setFeeForm] = useState(emptyFeeForm);
+
+// Use the logged-in user's school by default. Super admins must choose a school ID.
+useEffect(() => {
+  if (!currentUser) return;
+
+  const schoolId = String(currentUser.establishment_id ?? "");
+
+  setStudentForm((previous) => ({ ...previous, establishment_id: schoolId }));
+  setTeacherForm((previous) => ({ ...previous, establishment_id: schoolId }));
+  setClassForm((previous) => ({ ...previous, establishment_id: schoolId }));
+  setSubjectForm((previous) => ({ ...previous, establishment_id: schoolId }));
+  setFeeForm((previous) => ({ ...previous, establishment_id: schoolId }));
+}, [currentUser]);
 
 
 // =========================
@@ -1509,6 +1781,8 @@ const fetchAttendance = async () => {
 // LOAD DATA WHEN OPENING MODULE
 // =========================
 useEffect(() => {
+  if (!isAuthenticated) return;
+
   if (activeMenu === "Dashboard") {
     fetchStudents();
     fetchTeachers();
@@ -1517,6 +1791,16 @@ useEffect(() => {
     fetchSubjects();
     fetchGrades();
     fetchSchedules();
+  }
+  if (activeMenu === "Users") {
+    fetchUsers();
+    fetchParents();
+    fetchStudents();
+    fetchTeachers();
+  }
+  if (activeMenu === "Parents") {
+    fetchParents();
+    fetchStudents();
   }
   if (activeMenu === "Students") { fetchStudents(); fetchClasses(); }
   if (activeMenu === "Teachers") fetchTeachers();
@@ -1548,7 +1832,7 @@ useEffect(() => {
   if (activeMenu === "Calendar") {
     fetchCalendar();
   }
-
+}, [activeMenu, isAuthenticated]);
 
 const fetchRegistrationRequests = async () => {
   setRequestsLoading(true);
@@ -1700,8 +1984,6 @@ const handleRejectRegistration = async () => {
   }
 };
 
-}, [activeMenu]);
-
 // DASHBOARD STATISTICS (calculated outside useEffect)
 
 const now = new Date();
@@ -1838,7 +2120,7 @@ const todaySchedules = schedules
   const handleEditStudent = (student) => {
     setEditingStudentId(student.id);
     setStudentForm({
-      establishment_id: String(student.establishment_id ?? 1),
+      establishment_id: String(student.establishment_id ?? currentUser?.establishment_id ?? ""),
       first_name: student.first_name || "",
       last_name: student.last_name || "",
       birth_date: student.birth_date || "",
@@ -1986,7 +2268,7 @@ const todaySchedules = schedules
   const handleEditTeacher = (teacher) => {
     setEditingTeacherId(teacher.id);
     setTeacherForm({
-      establishment_id: String(teacher.establishment_id ?? 1),
+      establishment_id: String(teacher.establishment_id ?? currentUser?.establishment_id ?? ""),
       first_name: teacher.first_name || "",
       last_name: teacher.last_name || "",
       email: teacher.email || "",
@@ -2133,7 +2415,7 @@ const todaySchedules = schedules
   const handleEditClass = (schoolClass) => {
     setEditingClassId(schoolClass.id);
     setClassForm({
-      establishment_id: String(schoolClass.establishment_id ?? 1),
+      establishment_id: String(schoolClass.establishment_id ?? currentUser?.establishment_id ?? ""),
       name: schoolClass.name || "",
       academic_year: schoolClass.academic_year || "",
     });
@@ -2276,7 +2558,7 @@ const todaySchedules = schedules
   const handleEditSubject = (subject) => {
     setEditingSubjectId(subject.id);
     setSubjectForm({
-      establishment_id: String(subject.establishment_id ?? 1),
+      establishment_id: String(subject.establishment_id ?? currentUser?.establishment_id ?? ""),
       name: subject.name || "",
     });
     setShowSubjectForm(true);
@@ -6337,6 +6619,24 @@ if (!isAuthenticated) {
             }
           }}
         >
+          {currentUser?.role === "super_admin" && (
+            <div>
+              <label>Establishment ID *</label>
+              <input
+                type="number"
+                min="1"
+                value={feeForm.establishment_id}
+                onChange={(e) =>
+                  setFeeForm({
+                    ...feeForm,
+                    establishment_id: e.target.value,
+                  })
+                }
+                required
+              />
+            </div>
+          )}
+
           <div>
             <label>Fee Name</label>
             <input
@@ -6861,6 +7161,262 @@ if (!isAuthenticated) {
   </div>
 )}
 
+
+{/* USERS MODULE */}
+{activeMenu === "Users" && (
+  <div className="module-container">
+    <div className="welcome-section">
+      <div>
+        <p className="welcome-label">ACCOUNT MANAGEMENT</p>
+        <h1>Users</h1>
+        <p className="welcome-description">Create and manage login accounts for your school.</p>
+      </div>
+    </div>
+
+    <div className="content-card">
+      <h3>{editingUserId ? "Edit User Account" : "Create User Account"}</h3>
+      {usersMessage && <p style={{ color: usersMessage.toLowerCase().includes("success") ? "#16803c" : "#b42318" }}>{usersMessage}</p>}
+      <form onSubmit={handleUserSubmit} className="profile-grid">
+        {userRole === "super_admin" && (
+          <div className="profile-field">
+            <label>Establishment ID *</label>
+            <input type="number" min="1" required value={userForm.establishment_id}
+              onChange={(e) => setUserForm({ ...userForm, establishment_id: e.target.value })} />
+          </div>
+        )}
+        <div className="profile-field">
+          <label>Full Name *</label>
+          <input required minLength="2" maxLength="150" value={userForm.full_name}
+            onChange={(e) => setUserForm({ ...userForm, full_name: e.target.value })} />
+        </div>
+        <div className="profile-field">
+          <label>Email *</label>
+          <input type="email" required value={userForm.email}
+            onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
+        </div>
+        {!editingUserId && (
+          <div className="profile-field">
+            <label>Initial Password *</label>
+            <input type="password" required minLength="8" maxLength="72" value={userForm.password}
+              onChange={(e) => setUserForm({ ...userForm, password: e.target.value })} />
+          </div>
+        )}
+        <div className="profile-field">
+          <label>Role *</label>
+          <select value={userForm.role} onChange={(e) => setUserForm({
+            ...userForm, role: e.target.value, parent_id: "", student_id: "", teacher_id: ""
+          })}>
+            <option value="teacher">Teacher</option>
+            <option value="student">Student</option>
+            <option value="parent">Parent</option>
+            {userRole === "super_admin" && <option value="admin">Admin</option>}
+          </select>
+        </div>
+        {userForm.role === "parent" && (
+          <div className="profile-field">
+            <label>Parent Record *</label>
+            <select required value={userForm.parent_id}
+              onChange={(e) => setUserForm({ ...userForm, parent_id: e.target.value })}>
+              <option value="">Select parent</option>
+              {parents.filter((p) => Number(p.establishment_id) === Number(userForm.establishment_id || currentUser?.establishment_id))
+                .map((p) => <option key={p.id} value={p.id}>{p.full_name} (#{p.id})</option>)}
+            </select>
+          </div>
+        )}
+        {userForm.role === "student" && (
+          <div className="profile-field">
+            <label>Student Record *</label>
+            <select required value={userForm.student_id}
+              onChange={(e) => setUserForm({ ...userForm, student_id: e.target.value })}>
+              <option value="">Select student</option>
+              {students.filter((s) => Number(s.establishment_id) === Number(userForm.establishment_id || currentUser?.establishment_id))
+                .map((s) => <option key={s.id} value={s.id}>{`${s.first_name || ""} ${s.last_name || ""}`.trim()} (#{s.id})</option>)}
+            </select>
+          </div>
+        )}
+        {userForm.role === "teacher" && (
+          <div className="profile-field">
+            <label>Teacher Record *</label>
+            <select required value={userForm.teacher_id}
+              onChange={(e) => setUserForm({ ...userForm, teacher_id: e.target.value })}>
+              <option value="">Select teacher</option>
+              {teachers.filter((t) => Number(t.establishment_id) === Number(userForm.establishment_id || currentUser?.establishment_id))
+                .map((t) => <option key={t.id} value={t.id}>{`${t.first_name || ""} ${t.last_name || ""}`.trim()} (#{t.id})</option>)}
+            </select>
+          </div>
+        )}
+        {editingUserId && (
+          <div className="profile-field">
+            <label>Account Status</label>
+            <select value={String(userForm.is_active)} onChange={(e) => setUserForm({ ...userForm, is_active: e.target.value === "true" })}>
+              <option value="true">Active</option>
+              <option value="false">Inactive</option>
+            </select>
+          </div>
+        )}
+        <div style={{ display: "flex", gap: "10px", alignItems: "end", flexWrap: "wrap" }}>
+          <button type="submit" className="primary-btn">{editingUserId ? "Save Changes" : "Create Account"}</button>
+          {editingUserId && <button type="button" className="secondary-button" onClick={() => {
+            setEditingUserId(null);
+            setUserForm({ establishment_id: String(currentUser?.establishment_id ?? ""), full_name: "", email: "", password: "", role: "student", parent_id: "", student_id: "", teacher_id: "", is_active: true });
+          }}>Cancel</button>}
+        </div>
+      </form>
+    </div>
+
+    <div className="content-card">
+      <h3>Existing Accounts</h3>
+      {usersLoading ? <p>Loading users...</p> : (
+        <div style={{ overflowX: "auto" }}>
+          <table className="users-parents-table">
+            <thead><tr>
+              <th style={{ textAlign: "left", padding: "10px" }}>Name</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Email</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Role</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Status</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Actions</th>
+            </tr></thead>
+            <tbody>
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td style={{ padding: "10px" }}>{u.full_name}</td>
+                  <td style={{ padding: "10px" }}>{u.email}</td>
+                  <td style={{ padding: "10px" }}>{u.role}</td>
+                  <td style={{ padding: "10px" }}>{u.is_active ? "Active" : "Inactive"}</td>
+                  <td style={{ padding: "10px", whiteSpace: "nowrap" }}>
+                    {u.role !== "super_admin" && !(userRole === "admin" && u.role === "admin") && (
+                      <button type="button" className="secondary-button" onClick={() => startEditUser(u)}>Edit</button>
+                    )}
+                    {" "}
+                    {u.id !== currentUser?.id && u.role !== "super_admin" && !(userRole === "admin" && u.role === "admin") && (
+                      <button type="button" className="secondary-button" onClick={() => handleDeleteUser(u.id)}>Delete</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {users.length === 0 && <tr><td colSpan="5" style={{ padding: "14px" }}>No user accounts found.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  </div>
+)}
+
+{/* PARENTS MODULE */}
+{activeMenu === "Parents" && (
+  <div className="module-container">
+    <div className="welcome-section">
+      <div>
+        <p className="welcome-label">FAMILY MANAGEMENT</p>
+        <h1>Parents</h1>
+        <p className="welcome-description">Manage parent records and link parents to students.</p>
+      </div>
+    </div>
+
+    <div className="content-card">
+      <h3>{editingParentId ? "Edit Parent" : "Add Parent"}</h3>
+      {parentsMessage && <p style={{ color: parentsMessage.toLowerCase().includes("success") ? "#16803c" : "#b42318" }}>{parentsMessage}</p>}
+      <form onSubmit={handleParentSubmit} className="profile-grid">
+        {userRole === "super_admin" && (
+          <div className="profile-field">
+            <label>Establishment ID *</label>
+            <input type="number" min="1" required value={parentForm.establishment_id}
+              onChange={(e) => setParentForm({ ...parentForm, establishment_id: e.target.value })} />
+          </div>
+        )}
+        <div className="profile-field">
+          <label>Full Name *</label>
+          <input required minLength="2" maxLength="150" value={parentForm.full_name}
+            onChange={(e) => setParentForm({ ...parentForm, full_name: e.target.value })} />
+        </div>
+        <div className="profile-field">
+          <label>Phone</label>
+          <input type="tel" maxLength="30" value={parentForm.phone}
+            onChange={(e) => setParentForm({ ...parentForm, phone: e.target.value })} />
+        </div>
+        <div className="profile-field">
+          <label>Email</label>
+          <input type="email" maxLength="150" value={parentForm.email}
+            onChange={(e) => setParentForm({ ...parentForm, email: e.target.value })} />
+        </div>
+        <div style={{ display: "flex", gap: "10px", alignItems: "end" }}>
+          <button type="submit" className="primary-btn">{editingParentId ? "Save Changes" : "Add Parent"}</button>
+          {editingParentId && <button type="button" className="secondary-button" onClick={() => {
+            setEditingParentId(null);
+            setParentForm({ establishment_id: String(currentUser?.establishment_id ?? ""), full_name: "", phone: "", email: "" });
+          }}>Cancel</button>}
+        </div>
+      </form>
+    </div>
+
+    <div className="content-card">
+      <h3>Link Parent to Student</h3>
+      <form onSubmit={handleParentStudentLink} className="profile-grid">
+        <div className="profile-field">
+          <label>Parent *</label>
+          <select required value={parentLinkForm.parent_id}
+            onChange={(e) => setParentLinkForm({ ...parentLinkForm, parent_id: e.target.value })}>
+            <option value="">Select parent</option>
+            {parents.map((p) => <option key={p.id} value={p.id}>{p.full_name} (#{p.id})</option>)}
+          </select>
+        </div>
+        <div className="profile-field">
+          <label>Student *</label>
+          <select required value={parentLinkForm.student_id}
+            onChange={(e) => setParentLinkForm({ ...parentLinkForm, student_id: e.target.value })}>
+            <option value="">Select student</option>
+            {students.filter((s) => {
+              const selectedParent = parents.find((p) => Number(p.id) === Number(parentLinkForm.parent_id));
+              return selectedParent
+                ? Number(s.establishment_id) === Number(selectedParent.establishment_id)
+                : Number(s.establishment_id) === Number(currentUser?.establishment_id);
+            }).map((s) => <option key={s.id} value={s.id}>{`${s.first_name || ""} ${s.last_name || ""}`.trim()} (#{s.id})</option>)}
+          </select>
+        </div>
+        <div style={{ display: "flex", alignItems: "end" }}>
+          <button type="submit" className="primary-btn">Link Parent & Student</button>
+        </div>
+      </form>
+      <p style={{ color: "#777", fontSize: "13px", marginTop: "10px" }}>
+        The backend checks that the parent and student belong to the same school and prevents duplicate links.
+      </p>
+    </div>
+
+    <div className="content-card">
+      <h3>Parents List</h3>
+      {parentsLoading ? <p>Loading parents...</p> : (
+        <div style={{ overflowX: "auto" }}>
+          <table className="users-parents-table">
+            <thead><tr>
+              <th style={{ textAlign: "left", padding: "10px" }}>Name</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Email</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Phone</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>School ID</th>
+              <th style={{ textAlign: "left", padding: "10px" }}>Actions</th>
+            </tr></thead>
+            <tbody>
+              {parents.map((parent) => (
+                <tr key={parent.id}>
+                  <td style={{ padding: "10px" }}>{parent.full_name}</td>
+                  <td style={{ padding: "10px" }}>{parent.email || "—"}</td>
+                  <td style={{ padding: "10px" }}>{parent.phone || "—"}</td>
+                  <td style={{ padding: "10px" }}>{parent.establishment_id}</td>
+                  <td style={{ padding: "10px", whiteSpace: "nowrap" }}>
+                    <button type="button" className="secondary-button" onClick={() => startEditParent(parent)}>Edit</button>
+                    {" "}
+                    <button type="button" className="secondary-button" onClick={() => handleDeleteParent(parent.id)}>Delete</button>
+                  </td>
+                </tr>
+              ))}
+              {parents.length === 0 && <tr><td colSpan="5" style={{ padding: "14px" }}>No parents found.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  </div>
+)}
 
 {/* MY PROFILE */}
 {activeMenu === "My Profile" && (
