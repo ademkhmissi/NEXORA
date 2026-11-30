@@ -1,53 +1,36 @@
 
 import os
-import json
-import urllib.request
-import urllib.error
-
-
-RESEND_API_URL = "https://api.resend.com/emails"
+import smtplib
+from email.message import EmailMessage
 
 
 def send_email(to: str, subject: str, html_content: str):
-    api_key = os.getenv("RESEND_API_KEY")
+    smtp_host = os.getenv("SMTP_HOST", "smtp-relay.brevo.com")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_password = os.getenv("SMTP_PASSWORD")
     email_from = os.getenv("EMAIL_FROM")
 
-    if not api_key:
-        raise RuntimeError("RESEND_API_KEY is not configured.")
+    if not smtp_user or not smtp_password or not email_from:
+        raise RuntimeError("Brevo SMTP environment variables are missing.")
 
-    if not email_from:
-        raise RuntimeError("EMAIL_FROM is not configured.")
+    message = EmailMessage()
+    message["From"] = email_from
+    message["To"] = to
+    message["Subject"] = subject
 
-    payload = {
-        "from": email_from,
-        "to": [to],
-        "subject": subject,
-        "html": html_content
-    }
-
-    data = json.dumps(payload).encode("utf-8")
-
-    request = urllib.request.Request(
-        RESEND_API_URL,
-        data=data,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
+    message.set_content(
+        "Please view this email in an HTML-compatible email client."
     )
+    message.add_alternative(html_content, subtype="html")
 
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            result = json.loads(response.read().decode("utf-8"))
-            return result
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_password)
+            server.send_message(message)
 
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(
-            f"Email provider rejected the request (HTTP {error.code})."
-        ) from None
+        return {"success": True}
 
-    except urllib.error.URLError:
-        raise RuntimeError(
-            "Could not connect to the email provider."
-        ) from None
+    except (smtplib.SMTPException, OSError, ValueError):
+        raise RuntimeError("Could not send email using Brevo SMTP.") from None

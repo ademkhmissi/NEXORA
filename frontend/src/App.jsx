@@ -2901,6 +2901,24 @@ if (!isAuthenticated) {
         <button type="submit" disabled={loginLoading}>
           {loginLoading ? "Signing in..." : "Sign In"}
         </button>
+
+        <p style={{ textAlign: "center", marginTop: "18px", color: "#777" }}>
+          New school?{" "}
+          <button
+            type="button"
+            onClick={() => setPublicView("register")}
+            style={{
+              background: "none",
+              border: "none",
+              color: "#c96825",
+              fontWeight: 700,
+              cursor: "pointer",
+              padding: 0,
+            }}
+          >
+            Request an account
+          </button>
+        </p>
       </form>
     </div>
   );
