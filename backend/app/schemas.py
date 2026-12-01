@@ -11,9 +11,21 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class Login(LoginRequest):
+    pass
+
+
+class UserLogin(LoginRequest):
+    pass
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+class Token(TokenResponse):
+    pass
 
 
 class SchoolRegistrationCreate(BaseModel):
@@ -23,6 +35,10 @@ class SchoolRegistrationCreate(BaseModel):
     phone: str = Field(..., min_length=6, max_length=30)
     address: Optional[str] = Field(None, max_length=255)
     notes: Optional[str] = None
+
+
+class RegistrationRequestCreate(SchoolRegistrationCreate):
+    pass
 
 
 class SchoolRegistrationOut(BaseModel):
@@ -41,9 +57,30 @@ class SchoolRegistrationOut(BaseModel):
         from_attributes = True
 
 
+class SchoolRegistrationResponse(SchoolRegistrationOut):
+    pass
+
+
+class RegistrationRequestOut(SchoolRegistrationOut):
+    pass
+
+
+class RegistrationRequestResponse(SchoolRegistrationOut):
+    pass
+
+
 class RejectRegistrationRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=1000)
 
+
+class RegistrationRejectRequest(RejectRegistrationRequest):
+    pass
+
+
+class RejectRegistration(RejectRegistrationRequest):
+    pass
+class RegistrationReject(RejectRegistrationRequest):
+    pass
 
 class SetNewPasswordRequest(BaseModel):
     token: str
@@ -51,6 +88,15 @@ class SetNewPasswordRequest(BaseModel):
     confirm_password: str = Field(..., min_length=8, max_length=72)
 
 
+class ActivateAccountRequest(SetNewPasswordRequest):
+    pass
+
+
+class SetPasswordRequest(SetNewPasswordRequest):
+    pass
+
+class PasswordSetupRequest(SetNewPasswordRequest):
+    pass
 # =========================
 # ESTABLISHMENTS
 # =========================
@@ -65,11 +111,22 @@ class EstablishmentCreate(EstablishmentBase):
     pass
 
 
+class EstablishmentUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=150)
+    address: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[EmailStr] = None
+
+
 class EstablishmentOut(EstablishmentBase):
     id: int
 
     class Config:
         from_attributes = True
+
+
+class EstablishmentResponse(EstablishmentOut):
+    pass
 
 
 # =========================
@@ -115,6 +172,10 @@ class UserOut(BaseModel):
         from_attributes = True
 
 
+class UserResponse(UserOut):
+    pass
+
+
 class ParentBase(BaseModel):
     establishment_id: int
     full_name: str = Field(..., min_length=2, max_length=150)
@@ -140,6 +201,10 @@ class ParentOut(ParentBase):
         from_attributes = True
 
 
+class ParentResponse(ParentOut):
+    pass
+
+
 class ParentStudentCreate(BaseModel):
     parent_id: int
     student_id: int
@@ -150,6 +215,10 @@ class ParentStudentOut(ParentStudentCreate):
 
     class Config:
         from_attributes = True
+
+
+class ParentStudentResponse(ParentStudentOut):
+    pass
 
 
 # =========================
@@ -165,10 +234,18 @@ class ClassCreate(ClassBase):
     pass
 
 
+class SchoolClassCreate(ClassBase):
+    pass
+
+
 class ClassUpdate(BaseModel):
     establishment_id: Optional[int] = None
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     academic_year: Optional[str] = Field(None, max_length=30)
+
+
+class SchoolClassUpdate(ClassUpdate):
+    pass
 
 
 class ClassOut(ClassBase):
@@ -176,6 +253,18 @@ class ClassOut(ClassBase):
 
     class Config:
         from_attributes = True
+
+
+class ClassResponse(ClassOut):
+    pass
+
+
+class SchoolClassOut(ClassOut):
+    pass
+
+
+class SchoolClassResponse(ClassOut):
+    pass
 
 
 class StudentBase(BaseModel):
@@ -214,6 +303,10 @@ class StudentOut(StudentBase):
         from_attributes = True
 
 
+class StudentResponse(StudentOut):
+    pass
+
+
 class TeacherBase(BaseModel):
     establishment_id: int
     first_name: str = Field(..., min_length=1, max_length=100)
@@ -239,6 +332,10 @@ class TeacherOut(TeacherBase):
         from_attributes = True
 
 
+class TeacherResponse(TeacherOut):
+    pass
+
+
 class SubjectBase(BaseModel):
     establishment_id: int
     name: str = Field(..., min_length=1, max_length=100)
@@ -258,6 +355,10 @@ class SubjectOut(SubjectBase):
 
     class Config:
         from_attributes = True
+
+
+class SubjectResponse(SubjectOut):
+    pass
 
 
 # =========================
@@ -297,6 +398,10 @@ class GradeOut(GradeBase):
         from_attributes = True
 
 
+class GradeResponse(GradeOut):
+    pass
+
+
 class AttendanceBase(BaseModel):
     student_id: int
     attendance_date: date
@@ -320,6 +425,10 @@ class AttendanceOut(AttendanceBase):
 
     class Config:
         from_attributes = True
+
+
+class AttendanceResponse(AttendanceOut):
+    pass
 
 
 # =========================
@@ -354,6 +463,10 @@ class ScheduleOut(ScheduleBase):
         from_attributes = True
 
 
+class ScheduleResponse(ScheduleOut):
+    pass
+
+
 class HomeworkBase(BaseModel):
     class_id: int
     subject_id: int
@@ -379,6 +492,10 @@ class HomeworkOut(HomeworkBase):
 
     class Config:
         from_attributes = True
+
+
+class HomeworkResponse(HomeworkOut):
+    pass
 
 
 class AssessmentBase(BaseModel):
@@ -410,6 +527,10 @@ class AssessmentOut(AssessmentBase):
 
     class Config:
         from_attributes = True
+
+
+class AssessmentResponse(AssessmentOut):
+    pass
 
 
 class CalendarEventOut(BaseModel):
@@ -461,6 +582,10 @@ class FeeOut(FeeBase):
         from_attributes = True
 
 
+class FeeResponse(FeeOut):
+    pass
+
+
 class PaymentBase(BaseModel):
     student_id: int
     fee_id: int
@@ -486,3 +611,7 @@ class PaymentOut(PaymentBase):
 
     class Config:
         from_attributes = True
+
+
+class PaymentResponse(PaymentOut):
+    pass

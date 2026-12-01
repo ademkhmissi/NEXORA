@@ -266,3 +266,20 @@ class Payment(Base):
 
     student = relationship("Student", back_populates="payments")
     fee = relationship("Fee", back_populates="payments")
+
+class PasswordSetupToken(Base):
+    __tablename__ = "password_setup_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    token = Column(String(255), unique=True, index=True, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    used = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    user = relationship("User")
+
+# =========================
+# ALIASES DE COMPATIBILITÉ (models)
+# =========================
+RegistrationRequest = SchoolRegistrationRequest
