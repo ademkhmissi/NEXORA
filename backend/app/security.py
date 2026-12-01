@@ -28,6 +28,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
+hash_password = get_password_hash
+
 
 def generate_secure_token() -> tuple[str, str]:
     """
