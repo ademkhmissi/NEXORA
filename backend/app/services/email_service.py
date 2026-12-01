@@ -1,51 +1,48 @@
 import os
-import json
-import urllib.request
-import urllib.error
-
-RESEND_API_URL = "https://api.resend.com/emails"
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import formataddr
 
 
 def send_email(to: str, subject: str, html_content: str):
-    api_key = os.getenv("RESEND_API_KEY")
-    email_from = os.getenv("EMAIL_FROM")
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    gmail_user = os.getenv("GMAIL_USER")
+    gmail_app_password = os.getenv("GMAIL_APP_PASSWORD")
+    sender_name = os.getenv("EMAIL_SENDER_NAME", "NEXORA")
 
-    if not api_key:
-        raise RuntimeError("RESEND_API_KEY is not configured.")
+    if not gmail_user or not gmail_app_password:
+        raise RuntimeError("GMAIL_USER or GMAIL_APP_PASSWORD is not configured.")
 
-    if not email_from:
-        raise RuntimeError("EMAIL_FROM is not configured.")
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = formataddr((sender_name, gmail_user))
+    msg["To"] = to
 
-    payload = {
-        "from": email_from,
-        "to": [to],
-        "subject": subject,
-        "html": html_content
-    }
-
-    data = json.dumps(payload).encode("utf-8")
-
-    request = urllib.request.Request(
-        RESEND_API_URL,
-        data=data,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
 
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            result = json.loads(response.read().decode("utf-8"))
-            return result
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
+                server.login(gmail_user, gmail_app_password)
+                server.sendmail(gmail_user, [to], msg.as_string())
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(gmail_user, gmail_app_password)
+                server.sendmail(gmail_user, [to], msg.as_string())
 
-    except urllib.error.HTTPError as error:
+        return {"status": "sent", "to": to}
+
+    except smtplib.SMTPAuthenticationError:
         raise RuntimeError(
-            f"Email provider rejected the request (HTTP {error.code})."
+            "Gmail authentication failed. Use a 16-character Google App Password (not your regular Gmail password)."
         ) from None
 
-    except urllib.error.URLError:
+    except Exception as error:
         raise RuntimeError(
-            "Could not connect to the email provider."
+            f"Could not send email via Gmail SMTP: {str(error)}"
         ) from None
