@@ -1186,9 +1186,17 @@ def delete_user(
                 detail="You cannot delete another administrator."
             )
 
-    db.delete(user)
-
     try:
+        # Nettoyer les tokens de setup mot de passe et références d'audit avant suppression
+        db.query(PasswordSetupToken).filter(
+            PasswordSetupToken.user_id == user.id
+        ).delete(synchronize_session=False)
+
+        db.query(RegistrationRequest).filter(
+            RegistrationRequest.reviewed_by_user_id == user.id
+        ).update({"reviewed_by_user_id": None}, synchronize_session=False)
+
+        db.delete(user)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -1444,9 +1452,35 @@ def delete_student(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
 
-    db.delete(student)
-
     try:
+        # 1. Détacher le compte utilisateur lié à cet élève (sans supprimer le compte si tu préfères, ou le supprimer)
+        db.query(User).filter(User.student_id == student.id).update(
+            {"student_id": None}, synchronize_session=False
+        )
+
+        # 2. Supprimer les liens parent-élève, notes, présences et paiements/frais
+        db.query(ParentStudent).filter(ParentStudent.student_id == student.id).delete(
+            synchronize_session=False
+        )
+        db.query(Grade).filter(Grade.student_id == student.id).delete(
+            synchronize_session=False
+        )
+        db.query(Attendance).filter(Attendance.student_id == student.id).delete(
+            synchronize_session=False
+        )
+        fee_ids = [
+            f.id for f in db.query(Fee.id).filter(Fee.student_id == student.id).all()
+        ]
+        if fee_ids:
+            db.query(Payment).filter(Payment.fee_id.in_(fee_ids)).delete(
+                synchronize_session=False
+            )
+            db.query(Fee).filter(Fee.id.in_(fee_ids)).delete(
+                synchronize_session=False
+            )
+
+        # 3. Supprimer l'élève
+        db.delete(student)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -1456,7 +1490,6 @@ def delete_student(
         )
 
     return {"message": "Student deleted successfully"}
-
 
 # =========================
 # POST - CREATE TEACHER
@@ -2048,9 +2081,25 @@ def delete_class(
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
 
-    db.delete(school_class)
-
     try:
+        # 1. Détacher les élèves de cette classe sans les supprimer
+        db.query(Student).filter(Student.class_id == school_class.id).update(
+            {"class_id": None}, synchronize_session=False
+        )
+
+        # 2. Supprimer les emplois du temps, devoirs et évaluations liés à la classe
+        db.query(Schedule).filter(Schedule.class_id == school_class.id).delete(
+            synchronize_session=False
+        )
+        db.query(Homework).filter(Homework.class_id == school_class.id).delete(
+            synchronize_session=False
+        )
+        db.query(Assessment).filter(Assessment.class_id == school_class.id).delete(
+            synchronize_session=False
+        )
+
+        # 3. Supprimer la classe
+        db.delete(school_class)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -2060,7 +2109,6 @@ def delete_class(
         )
 
     return {"message": "Class deleted successfully."}
-
 
 # ============================================================
 # SUBJECTS MODULE
