@@ -252,30 +252,6 @@ def get_current_user(
 
 Base.metadata.create_all(bind=engine)
 
-# Ensure Neon columns are synced and allow NULL teacher_id when admin or super_admin creates homework/assessment
-# Ensure Neon columns are synced and allow NULL teacher_id when admin or super_admin creates homework/assessment
-with engine.begin() as conn:
-    conn.execute(text("ALTER TABLE homeworks ALTER COLUMN teacher_id DROP NOT NULL;"))
-    conn.execute(text("ALTER TABLE assessments ALTER COLUMN teacher_id DROP NOT NULL;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS establishment_id INTEGER;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(150);"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS hashed_password VARCHAR(255);"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(50);"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_id INTEGER;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS student_id INTEGER;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS teacher_id INTEGER;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;"))
-    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;"))
-    conn.execute(text("""
-    DO $$
-    BEGIN
-        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='password_hash') THEN
-            UPDATE users SET hashed_password = password_hash WHERE hashed_password IS NULL;
-        END IF;
-    END $$;
-"""))
-    
-
 app = FastAPI(
     title="NEXORA API",
     description="""
@@ -721,7 +697,7 @@ def login(
 
     if not verify_password(
         login_data.password,
-        user.hashed_password
+        user.password_hash
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1191,12 +1167,6 @@ def delete_user(
             detail="Utilisateur introuvable."
         )
 
-    if str(user.id) == str(payload.get("sub")):
-        raise HTTPException(
-            status_code=400,
-            detail="You cannot delete your own account."
-        )
-
     if user.role == "super_admin":
         raise HTTPException(
             status_code=403,
@@ -1215,14 +1185,6 @@ def delete_user(
                 status_code=403,
                 detail="You cannot delete another administrator."
             )
-
-    # Clean dependent tokens and review references before deleting the user
-    db.query(PasswordSetupToken).filter(
-        PasswordSetupToken.user_id == user_id
-    ).delete(synchronize_session=False)
-    db.query(RegistrationRequest).filter(
-        RegistrationRequest.reviewed_by_user_id == user_id
-    ).update({"reviewed_by_user_id": None}, synchronize_session=False)
 
     db.delete(user)
 
@@ -1481,13 +1443,6 @@ def delete_student(
 
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
-
-    # Clean dependent student records before deleting the student
-    db.query(Grade).filter(Grade.student_id == student_id).delete(synchronize_session=False)
-    db.query(Attendance).filter(Attendance.student_id == student_id).delete(synchronize_session=False)
-    db.query(Payment).filter(Payment.student_id == student_id).delete(synchronize_session=False)
-    db.query(ParentStudent).filter(ParentStudent.student_id == student_id).delete(synchronize_session=False)
-    db.query(User).filter(User.student_id == student_id).update({"student_id": None}, synchronize_session=False)
 
     db.delete(student)
 
@@ -2092,12 +2047,6 @@ def delete_class(
 
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
-
-    # Detach students and clean class-level schedules, homeworks, and assessments
-    db.query(Student).filter(Student.class_id == class_id).update({"class_id": None}, synchronize_session=False)
-    db.query(Schedule).filter(Schedule.class_id == class_id).delete(synchronize_session=False)
-    db.query(Homework).filter(Homework.class_id == class_id).delete(synchronize_session=False)
-    db.query(Assessment).filter(Assessment.class_id == class_id).delete(synchronize_session=False)
 
     db.delete(school_class)
 
@@ -5989,7 +5938,7 @@ def set_new_password(
                 detail="Password must not exceed 72 UTF-8 bytes."
             )
 
-        user.hashed_password = hash_password(data.new_password)
+        user.password_hash = hash_password(data.new_password)
         user.is_active = True
         setup_token.used_at = now
 
