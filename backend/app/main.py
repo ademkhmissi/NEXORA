@@ -252,6 +252,11 @@ def get_current_user(
 
 Base.metadata.create_all(bind=engine)
 
+# Ensure Neon columns allow NULL teacher_id when admin or super_admin creates homework/assessment
+with engine.begin() as conn:
+    conn.execute(text("ALTER TABLE homeworks ALTER COLUMN teacher_id DROP NOT NULL;"))
+    conn.execute(text("ALTER TABLE assessments ALTER COLUMN teacher_id DROP NOT NULL;"))
+
 app = FastAPI(
     title="NEXORA API",
     description="""
@@ -1167,6 +1172,12 @@ def delete_user(
             detail="Utilisateur introuvable."
         )
 
+    if str(user.id) == str(payload.get("sub")):
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot delete your own account."
+        )
+
     if user.role == "super_admin":
         raise HTTPException(
             status_code=403,
@@ -1185,6 +1196,14 @@ def delete_user(
                 status_code=403,
                 detail="You cannot delete another administrator."
             )
+
+    # Clean dependent tokens and review references before deleting the user
+    db.query(PasswordSetupToken).filter(
+        PasswordSetupToken.user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(RegistrationRequest).filter(
+        RegistrationRequest.reviewed_by_user_id == user_id
+    ).update({"reviewed_by_user_id": None}, synchronize_session=False)
 
     db.delete(user)
 
@@ -1443,6 +1462,13 @@ def delete_student(
 
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
+
+    # Clean dependent student records before deleting the student
+    db.query(Grade).filter(Grade.student_id == student_id).delete(synchronize_session=False)
+    db.query(Attendance).filter(Attendance.student_id == student_id).delete(synchronize_session=False)
+    db.query(Payment).filter(Payment.student_id == student_id).delete(synchronize_session=False)
+    db.query(ParentStudent).filter(ParentStudent.student_id == student_id).delete(synchronize_session=False)
+    db.query(User).filter(User.student_id == student_id).update({"student_id": None}, synchronize_session=False)
 
     db.delete(student)
 
@@ -2047,6 +2073,12 @@ def delete_class(
 
     if school_class is None:
         raise HTTPException(status_code=404, detail="Class not found.")
+
+    # Detach students and clean class-level schedules, homeworks, and assessments
+    db.query(Student).filter(Student.class_id == class_id).update({"class_id": None}, synchronize_session=False)
+    db.query(Schedule).filter(Schedule.class_id == class_id).delete(synchronize_session=False)
+    db.query(Homework).filter(Homework.class_id == class_id).delete(synchronize_session=False)
+    db.query(Assessment).filter(Assessment.class_id == class_id).delete(synchronize_session=False)
 
     db.delete(school_class)
 

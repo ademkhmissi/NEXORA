@@ -748,6 +748,7 @@ function App() {
   const [parentsMessage, setParentsMessage] = useState("");
   const [editingUserId, setEditingUserId] = useState(null);
   const [editingParentId, setEditingParentId] = useState(null);
+  const [showUserPassword, setShowUserPassword] = useState(false);
   const [userForm, setUserForm] = useState({
     establishment_id: String(currentUser?.establishment_id ?? ""),
     full_name: "",
@@ -869,6 +870,7 @@ function App() {
           : "User created successfully."
       );
       setEditingUserId(null);
+      setShowUserPassword(false);
       setUserForm({
         establishment_id: String(currentUser?.establishment_id ?? ""),
         full_name: "",
@@ -888,6 +890,7 @@ function App() {
 
   const startEditUser = (user) => {
     setEditingUserId(user.id);
+    setShowUserPassword(false);
     setUserForm({
       establishment_id: String(user.establishment_id ?? ""),
       full_name: user.full_name || "",
@@ -3895,6 +3898,7 @@ function App() {
                         <input
                           name="birth_date"
                           type="date"
+                          max="2099-12-31"
                           value={studentForm.birth_date}
                           onChange={handleStudentChange}
                         />
@@ -4862,6 +4866,7 @@ function App() {
                         <input
                           name="exam_date"
                           type="date"
+                          max="2099-12-31"
                           value={gradeForm.exam_date}
                           onChange={handleGradeChange}
                         />
@@ -5094,6 +5099,7 @@ function App() {
                   <label>Date</label>
                   <input
                     type="date"
+                    max="2099-12-31"
                     name="attendance_date"
                     value={attendanceForm.attendance_date}
                     onChange={handleAttendanceChange}
@@ -5776,6 +5782,7 @@ function App() {
                       <label>Deadline</label>
                       <input
                         type="datetime-local"
+                        max="2099-12-31T23:59"
                         value={homeworkForm.deadline}
                         onChange={(e) =>
                           setHomeworkForm({
@@ -6234,6 +6241,7 @@ function App() {
                       <label>Date and time</label>
                       <input
                         type="datetime-local"
+                        max="2099-12-31T23:59"
                         value={assessmentForm.scheduled_at}
                         onChange={(e) =>
                           setAssessmentForm({
@@ -7142,6 +7150,7 @@ function App() {
                       <label>Payment Date</label>
                       <input
                         type="date"
+                        max="2099-12-31"
                         value={paymentForm.payment_date}
                         onChange={(e) =>
                           setPaymentForm({
@@ -7413,16 +7422,27 @@ function App() {
                   {!editingUserId && (
                     <div className="profile-field">
                       <label>Initial Password *</label>
-                      <input
-                        type="password"
-                        required
-                        minLength="8"
-                        maxLength="72"
-                        value={userForm.password}
-                        onChange={(e) =>
-                          setUserForm({ ...userForm, password: e.target.value })
-                        }
-                      />
+                      <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                        <input
+                          type={showUserPassword ? "text" : "password"}
+                          required
+                          minLength="8"
+                          maxLength="72"
+                          value={userForm.password}
+                          onChange={(e) =>
+                            setUserForm({ ...userForm, password: e.target.value })
+                          }
+                          style={{ flex: 1 }}
+                        />
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => setShowUserPassword((prev) => !prev)}
+                          style={{ whiteSpace: "nowrap" }}
+                        >
+                          {showUserPassword ? "Hide" : "Show"}
+                        </button>
+                      </div>
                     </div>
                   )}
                   <div className="profile-field">
@@ -7453,26 +7473,41 @@ function App() {
                       <select
                         required
                         value={userForm.parent_id}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const selectedId = e.target.value;
+                          const selectedRec = parents.find(
+                            (p) => Number(p.id) === Number(selectedId)
+                          );
                           setUserForm({
                             ...userForm,
-                            parent_id: e.target.value,
-                          })
-                        }
+                            parent_id: selectedId,
+                            establishment_id:
+                              !userForm.establishment_id && selectedRec
+                                ? String(selectedRec.establishment_id)
+                                : userForm.establishment_id,
+                          });
+                        }}
                       >
                         <option value="">Select parent</option>
                         {parents
-                          .filter(
-                            (p) =>
-                              Number(p.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
-                          )
+                          .filter((p) => {
+                            const targetEst =
+                              userForm.establishment_id ||
+                              currentUser?.establishment_id;
+                            return (
+                              !targetEst ||
+                              Number(p.establishment_id) === Number(targetEst)
+                            );
+                          })
                           .map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.full_name}
+                              {userRole === "super_admin" &&
+                              !userForm.establishment_id
+                                ? ` (${getEstablishmentName(
+                                    p.establishment_id
+                                  )})`
+                                : ""}
                             </option>
                           ))}
                       </select>
@@ -7484,26 +7519,41 @@ function App() {
                       <select
                         required
                         value={userForm.student_id}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const selectedId = e.target.value;
+                          const selectedRec = students.find(
+                            (s) => Number(s.id) === Number(selectedId)
+                          );
                           setUserForm({
                             ...userForm,
-                            student_id: e.target.value,
-                          })
-                        }
+                            student_id: selectedId,
+                            establishment_id:
+                              !userForm.establishment_id && selectedRec
+                                ? String(selectedRec.establishment_id)
+                                : userForm.establishment_id,
+                          });
+                        }}
                       >
                         <option value="">Select student</option>
                         {students
-                          .filter(
-                            (s) =>
-                              Number(s.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
-                          )
+                          .filter((s) => {
+                            const targetEst =
+                              userForm.establishment_id ||
+                              currentUser?.establishment_id;
+                            return (
+                              !targetEst ||
+                              Number(s.establishment_id) === Number(targetEst)
+                            );
+                          })
                           .map((s) => (
                             <option key={s.id} value={s.id}>
                               {formatStudentName(s)}
+                              {userRole === "super_admin" &&
+                              !userForm.establishment_id
+                                ? ` (${getEstablishmentName(
+                                    s.establishment_id
+                                  )})`
+                                : ""}
                             </option>
                           ))}
                       </select>
@@ -7515,28 +7565,43 @@ function App() {
                       <select
                         required
                         value={userForm.teacher_id}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const selectedId = e.target.value;
+                          const selectedRec = teachers.find(
+                            (t) => Number(t.id) === Number(selectedId)
+                          );
                           setUserForm({
                             ...userForm,
-                            teacher_id: e.target.value,
-                          })
-                        }
+                            teacher_id: selectedId,
+                            establishment_id:
+                              !userForm.establishment_id && selectedRec
+                                ? String(selectedRec.establishment_id)
+                                : userForm.establishment_id,
+                          });
+                        }}
                       >
                         <option value="">Select teacher</option>
                         {teachers
-                          .filter(
-                            (t) =>
-                              Number(t.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
-                          )
+                          .filter((t) => {
+                            const targetEst =
+                              userForm.establishment_id ||
+                              currentUser?.establishment_id;
+                            return (
+                              !targetEst ||
+                              Number(t.establishment_id) === Number(targetEst)
+                            );
+                          })
                           .map((t) => (
                             <option key={t.id} value={t.id}>
                               {`${t.first_name || ""} ${
                                 t.last_name || ""
                               }`.trim()}
+                              {userRole === "super_admin" &&
+                              !userForm.establishment_id
+                                ? ` (${getEstablishmentName(
+                                    t.establishment_id
+                                  )})`
+                                : ""}
                             </option>
                           ))}
                       </select>
@@ -7576,6 +7641,7 @@ function App() {
                         className="secondary-button"
                         onClick={() => {
                           setEditingUserId(null);
+                          setShowUserPassword(false);
                           setUserForm({
                             establishment_id: String(
                               currentUser?.establishment_id ?? ""
