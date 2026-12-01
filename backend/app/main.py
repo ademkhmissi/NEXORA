@@ -5760,7 +5760,8 @@ def accept_registration_request(
             html_content=email_content
         )
         email_sent = True
-    except Exception:
+    except Exception as e:
+        print("EMAIL ERROR:", repr(e))
         email_sent = False
 
     return {
