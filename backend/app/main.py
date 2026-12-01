@@ -253,14 +253,20 @@ def get_current_user(
 Base.metadata.create_all(bind=engine)
 
 # Ensure Neon columns are synced and allow NULL teacher_id when admin or super_admin creates homework/assessment
+# Ensure Neon columns are synced and allow NULL teacher_id when admin or super_admin creates homework/assessment
 with engine.begin() as conn:
     conn.execute(text("ALTER TABLE homeworks ALTER COLUMN teacher_id DROP NOT NULL;"))
     conn.execute(text("ALTER TABLE assessments ALTER COLUMN teacher_id DROP NOT NULL;"))
+    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS establishment_id INTEGER;"))
+    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(150);"))
+    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS hashed_password VARCHAR(255);"))
+    conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(50);"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_id INTEGER;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS student_id INTEGER;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS teacher_id INTEGER;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;"))
+    
 
 app = FastAPI(
     title="NEXORA API",
