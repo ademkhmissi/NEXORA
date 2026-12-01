@@ -1,6 +1,5 @@
-
 from fastapi import FastAPI, HTTPException, Depends, status
-from fastapi.security import HTTPBearer
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
@@ -19,25 +18,25 @@ from app.schemas import (
     TeacherCreate, TeacherResponse,
     SchoolClassCreate, SchoolClassResponse,
     SubjectCreate, SubjectResponse,
-    ParentCreate, ParentResponse,GradeCreate,
-GradeResponse,AttendanceCreate,
-AttendanceResponse,ScheduleCreate,
-ScheduleResponse,FeeCreate,
-FeeResponse,PaymentCreate,
-PaymentResponse,LoginRequest,TokenResponse,ParentStudentCreate,
-ParentStudentResponse,
+    ParentCreate, ParentResponse, GradeCreate,
+    GradeResponse, AttendanceCreate,
+    AttendanceResponse, ScheduleCreate,
+    ScheduleResponse, FeeCreate,
+    FeeResponse, PaymentCreate,
+    PaymentResponse, LoginRequest, TokenResponse, ParentStudentCreate,
+    ParentStudentResponse,
     HomeworkCreate, HomeworkResponse,
-    AssessmentCreate, AssessmentResponse,RegistrationRequestCreate,
-RegistrationRequestResponse,
-RegistrationReject,
-PasswordSetupRequest,
+    AssessmentCreate, AssessmentResponse, RegistrationRequestCreate,
+    RegistrationRequestResponse,
+    RegistrationReject,
+    PasswordSetupRequest,
 )
 from app.security import (
     hash_password,
     verify_password,
     create_access_token,
-    decode_access_token,generate_password_setup_token,
-hash_password_setup_token,
+    decode_access_token, generate_password_setup_token,
+    hash_password_setup_token,
 )
 from app.models import (
     Establishment,
@@ -48,11 +47,19 @@ from app.models import (
     Subject,
     Parent,
     ParentStudent,
-    Grade,Attendance,Schedule,Fee,Payment,
-    Homework, Assessment,RegistrationRequest,
-PasswordSetupToken,
+    Grade, Attendance, Schedule, Fee, Payment,
+    Homework, Assessment, RegistrationRequest,
+    PasswordSetupToken,
 )
 from app.services.email_service import send_email
+
+from .tenant_guard import (
+    resolve_establishment_id,
+    assert_same_establishment,
+    get_authorized_student_ids,
+    assert_teacher_can_manage,
+)
+
 
 def validate_schedule_conflict(
     db: Session,
@@ -98,8 +105,6 @@ def validate_schedule_conflict(
             detail="A lesson must last at least 1 hour."
         )
 
-    # Resolve the class establishment once. This keeps conflict checks
-    # inside the same school and prevents cross-establishment comparisons.
     class_item = db.query(SchoolClass).filter(
         SchoolClass.id == class_id
     ).first()
@@ -138,8 +143,6 @@ def validate_schedule_conflict(
             existing_start = datetime.strptime(existing.start_time, "%H:%M")
             existing_end = datetime.strptime(existing.end_time, "%H:%M")
         except (TypeError, ValueError):
-            # Ignore legacy rows with malformed time values rather than
-            # allowing one old record to make all schedule writes fail.
             continue
 
         existing_start_minutes = existing_start.hour * 60 + existing_start.minute
@@ -195,10 +198,11 @@ def validate_schedule_conflict(
                     detail="This teacher already has a lesson during this time."
                 )
 
+
 security = HTTPBearer()
 
 
-def get_authenticated_payload(token, db: Session) -> dict:
+def get_authenticated_payload(token: HTTPAuthorizationCredentials, db: Session) -> dict:
     """Validate JWT and confirm that its user still exists and is active."""
     payload = decode_access_token(token.credentials)
 
@@ -226,6 +230,24 @@ def get_authenticated_payload(token, db: Session) -> dict:
         raise HTTPException(status_code=401, detail="Token permissions are no longer valid. Please log in again.")
 
     return payload
+
+
+def get_current_user(
+    token: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+) -> User:
+    payload = get_authenticated_payload(token, db)
+
+    user_id = payload.get("sub")
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Invalid token.")
+
+    user = db.query(User).filter(User.id == int(user_id)).first()
+
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive.")
+
+    return user
 
 
 Base.metadata.create_all(bind=engine)
@@ -301,12 +323,88 @@ def database_check():
 
 
 # =========================
-# GET ALL ESTABLISHMENTS
+# GET - CURRENT USER PROFILE
 # =========================
 
+@app.get("/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
+
+
 # =========================
-# GET - ALL ESTABLISHMENTS
+# GET - ESTABLISHMENT FORM OPTIONS
 # =========================
+
+@app.get("/api/establishments/{establishment_id}/options")
+def get_establishment_form_options(
+    establishment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """
+    Retourne les enseignants, élèves, parents, classes et matières d'un établissement donné
+    avec leurs noms réels pour alimenter les listes déroulantes du frontend.
+    """
+    target_est_id = resolve_establishment_id(
+        current_user,
+        requested_establishment_id=establishment_id,
+        require_for_super_admin=True,
+    )
+
+    teachers = (
+        db.query(models.Teacher)
+        .filter(models.Teacher.establishment_id == target_est_id)
+        .all()
+    )
+    students = (
+        db.query(models.Student)
+        .filter(models.Student.establishment_id == target_est_id)
+        .all()
+    )
+    parents = (
+        db.query(models.Parent)
+        .filter(models.Parent.establishment_id == target_est_id)
+        .all()
+    )
+    classes = (
+        db.query(models.SchoolClass)
+        .filter(models.SchoolClass.establishment_id == target_est_id)
+        .all()
+    )
+    subjects = (
+        db.query(models.Subject)
+        .filter(models.Subject.establishment_id == target_est_id)
+        .all()
+    )
+
+    def format_person(obj):
+        first = getattr(obj, "first_name", "") or ""
+        last = getattr(obj, "last_name", "") or ""
+        full = getattr(obj, "full_name", None) or f"{first} {last}".strip() or getattr(obj, "email", f"#{obj.id}")
+        return {"id": obj.id, "label": full, "email": getattr(obj, "email", None)}
+
+    return {
+        "establishment_id": target_est_id,
+        "teachers": [format_person(t) for t in teachers],
+        "students": [format_person(s) for s in students],
+        "parents": [format_person(p) for p in parents],
+        "classes": [
+            {
+                "id": c.id,
+                "label": getattr(c, "name", None) or f"{getattr(c, 'level', '')} {getattr(c, 'section', '')}".strip() or f"Classe #{c.id}",
+            }
+            for c in classes
+        ],
+        "subjects": [
+            {
+                "id": sub.id,
+                "label": getattr(sub, "name", f"Matière #{sub.id}"),
+                "class_id": getattr(sub, "class_id", None),
+                "teacher_id": getattr(sub, "teacher_id", None),
+            }
+            for sub in subjects
+        ],
+    }
 
 
 # =========================
@@ -315,7 +413,7 @@ def database_check():
 
 @app.get("/establishments", response_model=list[EstablishmentResponse])
 def get_establishments(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -355,7 +453,7 @@ def get_establishments(
 )
 def get_establishment(
     establishment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -405,7 +503,7 @@ def get_establishment(
 def update_establishment(
     establishment_id: int,
     establishment: EstablishmentUpdate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -473,7 +571,7 @@ def update_establishment(
 )
 def create_establishment(
     establishment: EstablishmentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -522,7 +620,7 @@ def create_establishment(
 @app.delete("/establishments/{establishment_id}")
 def delete_establishment(
     establishment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -565,6 +663,7 @@ def delete_establishment(
         "message": "Établissement supprimé avec succès."
     }
 
+
 # =========================
 # LOGIN
 # =========================
@@ -590,7 +689,6 @@ def login(
             detail="Ce compte est désactivé."
         )
 
-    # bcrypt only supports passwords up to 72 UTF-8 bytes.
     if len(login_data.password.encode("utf-8")) > 72:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -618,43 +716,6 @@ def login(
         "access_token": access_token,
         "token_type": "bearer"
     }
-
-# =========================
-# GET - CURRENT USER PROFILE
-# =========================
-
-@app.get("/me", response_model=UserResponse)
-def get_current_user(
-    token: str = Depends(security),
-    db: Session = Depends(get_db)
-):
-    payload = get_authenticated_payload(token, db)
-
-    if payload is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token."
-        )
-
-    user_id = payload.get("sub")
-
-    if user_id is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid token."
-        )
-
-    user = db.query(User).filter(
-        User.id == int(user_id)
-    ).first()
-
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=401,
-            detail="User not found or inactive."
-        )
-
-    return user
 
 
 # =========================
@@ -771,15 +832,10 @@ def get_current_parent(payload: dict, db: Session) -> User:
 
     return user
 
-# =========================
-# POST - CREATE USER
-# =========================
-
 
 # =========================
 # POST - CREATE USER
 # =========================
-
 
 @app.post(
     "/users",
@@ -788,7 +844,7 @@ def get_current_parent(payload: dict, db: Session) -> User:
 )
 def create_user(
     user: UserCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -885,9 +941,10 @@ def create_user(
     db.refresh(new_user)
     return new_user
 
+
 @app.get("/users", response_model=list[UserResponse])
 def get_users(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -916,9 +973,6 @@ def get_users(
 
     return query.all()
 
-# =========================
-# GET - USER BY ID
-# =========================
 
 # =========================
 # GET - USER BY ID
@@ -927,7 +981,7 @@ def get_users(
 @app.get("/users/{user_id}", response_model=UserResponse)
 def get_user(
     user_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -964,21 +1018,16 @@ def get_user(
 
     return user
 
-# =========================
-# PUT - UPDATE USER
-# =========================
-
 
 # =========================
 # PUT - UPDATE USER
 # =========================
-
 
 @app.put("/users/{user_id}", response_model=UserResponse)
 def update_user(
     user_id: int,
     user: UserUpdate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1084,10 +1133,11 @@ def update_user(
     db.refresh(existing_user)
     return existing_user
 
+
 @app.delete("/users/{user_id}")
 def delete_user(
     user_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1150,9 +1200,6 @@ def delete_user(
     return {
         "message": "Utilisateur supprimé avec succès."
     }
-# =========================
-# POST - CREATE STUDENT
-# =========================
 
 
 # =========================
@@ -1166,7 +1213,7 @@ def delete_user(
 )
 def create_student(
     student: StudentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1224,13 +1271,9 @@ def create_student(
 # GET - ALL STUDENTS
 # =========================
 
-# =========================
-# GET - ALL STUDENTS
-# =========================
-
 @app.get("/students", response_model=list[StudentResponse])
 def get_students(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1269,10 +1312,11 @@ def get_students(
         query = query.filter(Student.establishment_id == payload.get("establishment_id"))
     return query.all()
 
+
 @app.get("/students/{student_id}", response_model=StudentResponse)
 def get_student(
     student_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1313,11 +1357,12 @@ def get_student(
         raise HTTPException(status_code=404, detail="Student not found.")
     return student
 
+
 @app.put("/students/{student_id}", response_model=StudentResponse)
 def update_student(
     student_id: int,
     student: StudentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1376,7 +1421,7 @@ def update_student(
 @app.delete("/students/{student_id}")
 def delete_student(
     student_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1412,16 +1457,6 @@ def delete_student(
 
     return {"message": "Student deleted successfully"}
 
-# =========================
-# POST - CREATE TEACHER
-# =========================
-
-
-# =========================
-# POST - CREATE TEACHER
-# =========================
-
-
 
 # =========================
 # POST - CREATE TEACHER
@@ -1430,7 +1465,7 @@ def delete_student(
 @app.post("/teachers", response_model=TeacherResponse, status_code=201)
 def create_teacher(
     teacher: TeacherCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1445,11 +1480,9 @@ def create_teacher(
 
     establishment_id = teacher.establishment_id
 
-    # Admin can only create teachers in their own school
     if role == "admin" and establishment_id != current_establishment_id:
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    # Verify establishment exists
     establishment = db.query(Establishment).filter(
         Establishment.id == establishment_id
     ).first()
@@ -1488,7 +1521,7 @@ def create_teacher(
 
 @app.get("/teachers", response_model=list[TeacherResponse])
 def get_teachers(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1501,17 +1534,14 @@ def get_teachers(
 
     query = db.query(Teacher)
 
-    # Super Admin: all schools
     if role == "super_admin":
         pass
 
-    # Admin: own school only
     elif role == "admin":
         query = query.filter(
             Teacher.establishment_id == payload.get("establishment_id")
         )
 
-    # Teacher: own profile only
     elif role == "teacher":
         current_teacher = get_current_teacher(payload, db)
 
@@ -1520,7 +1550,6 @@ def get_teachers(
             Teacher.establishment_id == current_teacher.establishment_id
         )
 
-    # Parent: teachers of their children's classes
     elif role == "parent":
         parent_user = get_current_parent(payload, db)
 
@@ -1543,7 +1572,6 @@ def get_teachers(
             SchoolClass.establishment_id == parent_user.establishment_id
         )
 
-    # Student: teachers of their own class
     elif role == "student":
         current_student = get_current_student(payload, db)
 
@@ -1568,7 +1596,7 @@ def get_teachers(
 @app.get("/teachers/{teacher_id}", response_model=TeacherResponse)
 def get_teacher(
     teacher_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1583,17 +1611,14 @@ def get_teacher(
         Teacher.id == teacher_id
     )
 
-    # Super Admin: any school
     if role == "super_admin":
         pass
 
-    # Admin: own school only
     elif role == "admin":
         query = query.filter(
             Teacher.establishment_id == payload.get("establishment_id")
         )
 
-    # Teacher: own profile only
     elif role == "teacher":
         current_teacher = get_current_teacher(payload, db)
 
@@ -1602,7 +1627,6 @@ def get_teacher(
             Teacher.establishment_id == current_teacher.establishment_id
         )
 
-    # Parent: teachers of their children's classes
     elif role == "parent":
         parent_user = get_current_parent(payload, db)
 
@@ -1625,7 +1649,6 @@ def get_teacher(
             SchoolClass.establishment_id == parent_user.establishment_id
         )
 
-    # Student: teachers of their own class
     elif role == "student":
         current_student = get_current_student(payload, db)
 
@@ -1662,7 +1685,7 @@ def get_teacher(
 def update_teacher(
     teacher_id: int,
     teacher_data: TeacherCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1693,7 +1716,6 @@ def update_teacher(
             detail="Teacher not found."
         )
 
-    # Prevent moving teachers between schools
     if teacher_data.establishment_id != existing_teacher.establishment_id:
         raise HTTPException(
             status_code=403,
@@ -1724,7 +1746,7 @@ def update_teacher(
 @app.delete("/teachers/{teacher_id}")
 def delete_teacher(
     teacher_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1769,19 +1791,14 @@ def delete_teacher(
     }
 
 
-
 # ============================================================
 # CLASSES MODULE
 # ============================================================
 
-# =========================
-# POST - CREATE CLASS
-# =========================
-
 @app.post("/classes", response_model=SchoolClassResponse, status_code=201)
 def create_class(
     school_class: SchoolClassCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1823,13 +1840,9 @@ def create_class(
     return new_class
 
 
-# =========================
-# GET - ALL CLASSES
-# =========================
-
 @app.get("/classes", response_model=list[SchoolClassResponse])
 def get_classes(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1887,14 +1900,10 @@ def get_classes(
     return query.all()
 
 
-# =========================
-# GET - CLASS BY ID
-# =========================
-
 @app.get("/classes/{class_id}", response_model=SchoolClassResponse)
 def get_class(
     class_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -1958,15 +1967,11 @@ def get_class(
     return school_class
 
 
-# =========================
-# PUT - UPDATE CLASS
-# =========================
-
 @app.put("/classes/{class_id}", response_model=SchoolClassResponse)
 def update_class(
     class_id: int,
     class_data: SchoolClassCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2013,14 +2018,10 @@ def update_class(
     return school_class
 
 
-# =========================
-# DELETE - CLASS
-# =========================
-
 @app.delete("/classes/{class_id}")
 def delete_class(
     class_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2065,14 +2066,10 @@ def delete_class(
 # SUBJECTS MODULE
 # ============================================================
 
-# =========================
-# POST - CREATE SUBJECT
-# =========================
-
 @app.post("/subjects", response_model=SubjectResponse, status_code=201)
 def create_subject(
     subject: SubjectCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2113,13 +2110,9 @@ def create_subject(
     return new_subject
 
 
-# =========================
-# GET - ALL SUBJECTS
-# =========================
-
 @app.get("/subjects", response_model=list[SubjectResponse])
 def get_subjects(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2190,14 +2183,10 @@ def get_subjects(
     return query.all()
 
 
-# =========================
-# GET - SUBJECT BY ID
-# =========================
-
 @app.get("/subjects/{subject_id}", response_model=SubjectResponse)
 def get_subject(
     subject_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2274,15 +2263,11 @@ def get_subject(
     return subject
 
 
-# =========================
-# PUT - UPDATE SUBJECT
-# =========================
-
 @app.put("/subjects/{subject_id}", response_model=SubjectResponse)
 def update_subject(
     subject_id: int,
     subject_data: SubjectCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2328,14 +2313,10 @@ def update_subject(
     return subject
 
 
-# =========================
-# DELETE - SUBJECT
-# =========================
-
 @app.delete("/subjects/{subject_id}")
 def delete_subject(
     subject_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2375,24 +2356,10 @@ def delete_subject(
 
     return {"message": "Subject deleted successfully."}
 
-# =========================
-# PARENTS
-# =========================
-
-
-# =========================
-# CREATE PARENT
-# =========================
-
-
 
 # ============================================================
 # PARENTS MODULE
 # ============================================================
-
-# =========================
-# CREATE PARENT
-# =========================
 
 @app.post(
     "/parents",
@@ -2401,7 +2368,7 @@ def delete_subject(
 )
 def create_parent(
     parent: ParentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2442,13 +2409,9 @@ def create_parent(
     return new_parent
 
 
-# =========================
-# GET ALL PARENTS
-# =========================
-
 @app.get("/parents", response_model=list[ParentResponse])
 def get_parents(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2471,14 +2434,10 @@ def get_parents(
     return query.all()
 
 
-# =========================
-# GET PARENT BY ID
-# =========================
-
 @app.get("/parents/{parent_id}", response_model=ParentResponse)
 def get_parent(
     parent_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2508,15 +2467,11 @@ def get_parent(
     return parent
 
 
-# =========================
-# UPDATE PARENT
-# =========================
-
 @app.put("/parents/{parent_id}", response_model=ParentResponse)
 def update_parent(
     parent_id: int,
     parent_data: ParentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2572,14 +2527,10 @@ def update_parent(
     return parent
 
 
-# =========================
-# DELETE PARENT
-# =========================
-
 @app.delete("/parents/{parent_id}")
 def delete_parent(
     parent_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2624,10 +2575,6 @@ def delete_parent(
 # PARENT-STUDENT MODULE
 # ============================================================
 
-# =========================
-# LINK PARENT TO STUDENT
-# =========================
-
 @app.post(
     "/parent-students",
     response_model=ParentStudentResponse,
@@ -2635,7 +2582,7 @@ def delete_parent(
 )
 def link_parent_to_student(
     data: ParentStudentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2702,13 +2649,9 @@ def link_parent_to_student(
     return new_link
 
 
-# =========================
-# GET MY CHILDREN (PARENT)
-# =========================
-
 @app.get("/my-children", response_model=list[StudentResponse])
 def get_my_children(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2745,7 +2688,6 @@ def teacher_teaches_student_subject(
     student: Student,
     subject_id: int
 ) -> bool:
-
     if (
         student.class_id is None
         or student.establishment_id != teacher.establishment_id
@@ -2772,7 +2714,6 @@ def teacher_teaches_student_class(
     teacher: Teacher,
     student: Student
 ) -> bool:
-
     if (
         student.class_id is None
         or student.establishment_id != teacher.establishment_id
@@ -2793,14 +2734,10 @@ def teacher_teaches_student_class(
 # GRADES MODULE
 # ============================================================
 
-# =========================
-# POST - CREATE GRADE
-# =========================
-
 @app.post("/grades", response_model=GradeResponse)
 def create_grade(
     grade: GradeCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2891,13 +2828,9 @@ def create_grade(
     return new_grade
 
 
-# =========================
-# GET ALL GRADES
-# =========================
-
 @app.get("/grades", response_model=list[GradeResponse])
 def get_grades(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -2958,14 +2891,10 @@ def get_grades(
     return query.all()
 
 
-# =========================
-# GET GRADE BY ID
-# =========================
-
 @app.get("/grades/{grade_id}", response_model=GradeResponse)
 def get_grade(
     grade_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3032,15 +2961,11 @@ def get_grade(
     return result
 
 
-# =========================
-# PUT - UPDATE GRADE
-# =========================
-
 @app.put("/grades/{grade_id}", response_model=GradeResponse)
 def update_grade(
     grade_id: int,
     grade_data: GradeCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3182,14 +3107,10 @@ def update_grade(
     return existing_grade
 
 
-# =========================
-# DELETE GRADE
-# =========================
-
 @app.delete("/grades/{grade_id}")
 def delete_grade(
     grade_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3263,14 +3184,10 @@ def delete_grade(
 # ATTENDANCE MODULE
 # ============================================================
 
-# =========================
-# POST - CREATE ATTENDANCE
-# =========================
-
 @app.post("/attendance", response_model=AttendanceResponse, status_code=201)
 def create_attendance(
     attendance: AttendanceCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3330,13 +3247,9 @@ def create_attendance(
     return new_attendance
 
 
-# =========================
-# GET - ALL ATTENDANCE
-# =========================
-
 @app.get("/attendance", response_model=list[AttendanceResponse])
 def get_attendance(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3402,14 +3315,10 @@ def get_attendance(
     return query.all()
 
 
-# =========================
-# GET - ATTENDANCE BY ID
-# =========================
-
 @app.get("/attendance/{attendance_id}", response_model=AttendanceResponse)
 def get_attendance_by_id(
     attendance_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3482,15 +3391,11 @@ def get_attendance_by_id(
     return result
 
 
-# =========================
-# PUT - UPDATE ATTENDANCE
-# =========================
-
 @app.put("/attendance/{attendance_id}", response_model=AttendanceResponse)
 def update_attendance(
     attendance_id: int,
     attendance_data: AttendanceCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3534,7 +3439,6 @@ def update_attendance(
     if original_student is None:
         raise HTTPException(status_code=404, detail="Original student not found.")
 
-    # A teacher must be assigned to the original student's class.
     if role == "teacher":
         if not teacher_teaches_student_class(db, teacher, original_student):
             raise HTTPException(
@@ -3542,7 +3446,6 @@ def update_attendance(
                 detail="You cannot update attendance outside your assigned classes."
             )
 
-    # Find the new student, if the attendance is being reassigned.
     student_query = db.query(Student).filter(
         Student.id == attendance_data.student_id
     )
@@ -3558,8 +3461,6 @@ def update_attendance(
         )
 
     else:
-        # Super Admin can manage all schools, but this record
-        # remains associated with its original establishment.
         student_query = student_query.filter(
             Student.establishment_id == original_student.establishment_id
         )
@@ -3594,14 +3495,10 @@ def update_attendance(
     return existing_attendance
 
 
-# =========================
-# DELETE - ATTENDANCE
-# =========================
-
 @app.delete("/attendance/{attendance_id}")
 def delete_attendance(
     attendance_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3678,14 +3575,10 @@ def delete_attendance(
 # SCHEDULES MODULE
 # ============================================================
 
-# =========================
-# POST - CREATE SCHEDULE
-# =========================
-
 @app.post("/schedules", response_model=ScheduleResponse, status_code=201)
 def create_schedule(
     schedule: ScheduleCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3760,13 +3653,9 @@ def create_schedule(
     return new_schedule
 
 
-# =========================
-# GET - ALL SCHEDULES
-# =========================
-
 @app.get("/schedules", response_model=list[ScheduleResponse])
 def get_schedules(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3834,14 +3723,10 @@ def get_schedules(
     return query.distinct().all()
 
 
-# =========================
-# GET - SCHEDULE BY ID
-# =========================
-
 @app.get("/schedules/{schedule_id}", response_model=ScheduleResponse)
 def get_schedule(
     schedule_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3915,15 +3800,11 @@ def get_schedule(
     return schedule
 
 
-# =========================
-# PUT - UPDATE SCHEDULE
-# =========================
-
 @app.put("/schedules/{schedule_id}", response_model=ScheduleResponse)
 def update_schedule(
     schedule_id: int,
     schedule_data: ScheduleCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -3962,7 +3843,6 @@ def update_schedule(
 
     target_establishment_id = original_class.establishment_id
 
-    # A schedule cannot be moved to another establishment.
     class_item = db.query(SchoolClass).filter(
         SchoolClass.id == schedule_data.class_id,
         SchoolClass.establishment_id == target_establishment_id
@@ -4020,14 +3900,10 @@ def update_schedule(
     return existing_schedule
 
 
-# =========================
-# DELETE - SCHEDULE
-# =========================
-
 @app.delete("/schedules/{schedule_id}")
 def delete_schedule(
     schedule_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4075,7 +3951,7 @@ def delete_schedule(
 @app.post("/fees", response_model=FeeResponse, status_code=201)
 def create_fee(
     fee: FeeCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4116,7 +3992,7 @@ def create_fee(
 
 @app.get("/fees", response_model=list[FeeResponse])
 def get_fees(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4142,7 +4018,7 @@ def get_fees(
 @app.get("/fees/{fee_id}", response_model=FeeResponse)
 def get_fee(
     fee_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4174,7 +4050,7 @@ def get_fee(
 def update_fee(
     fee_id: int,
     fee_data: FeeCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4221,7 +4097,7 @@ def update_fee(
 @app.delete("/fees/{fee_id}")
 def delete_fee(
     fee_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4264,7 +4140,7 @@ def delete_fee(
 @app.post("/payments", response_model=PaymentResponse, status_code=201)
 def create_payment(
     payment: PaymentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4318,7 +4194,7 @@ def create_payment(
 
 @app.get("/payments", response_model=list[PaymentResponse])
 def get_payments(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4369,7 +4245,7 @@ def get_payments(
 @app.get("/payments/{payment_id}", response_model=PaymentResponse)
 def get_payment(
     payment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4428,7 +4304,7 @@ def get_payment(
 def update_payment(
     payment_id: int,
     payment_data: PaymentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4505,7 +4381,7 @@ def update_payment(
 @app.delete("/payments/{payment_id}")
 def delete_payment(
     payment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4549,20 +4425,6 @@ def delete_payment(
 # ============================================================
 # HOMEWORKS, ASSESSMENTS, CALENDAR & SCHOOL REGISTRATION
 # ============================================================
-
-# Required imports at the top of main.py if not already present:
-# import html
-# import os
-# import secrets
-# from datetime import datetime, timedelta, timezone
-# from fastapi import Depends, HTTPException
-# from sqlalchemy.orm import Session
-# from sqlalchemy.exc import IntegrityError
-
-
-# =========================
-# HOMEWORKS HELPERS
-# =========================
 
 def _homework_class_query(payload: dict, db: Session):
     """Return the class IDs visible to the authenticated user."""
@@ -4662,14 +4524,10 @@ def _homework_teacher_query(query, teacher: Teacher):
     )
 
 
-# =========================
-# CREATE HOMEWORK
-# =========================
-
 @app.post("/homeworks", response_model=HomeworkResponse, status_code=201)
 def create_homework(
     homework_data: HomeworkCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4748,13 +4606,9 @@ def create_homework(
     return new_homework
 
 
-# =========================
-# GET ALL HOMEWORKS
-# =========================
-
 @app.get("/homeworks", response_model=list[HomeworkResponse])
 def get_homeworks(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4791,18 +4645,13 @@ def get_homeworks(
             Homework.establishment_id == establishment_id
         )
 
-    # Super Admin can see all schools.
     return query.order_by(Homework.deadline.asc()).all()
 
-
-# =========================
-# GET HOMEWORK BY ID
-# =========================
 
 @app.get("/homeworks/{homework_id}", response_model=HomeworkResponse)
 def get_homework(
     homework_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4852,15 +4701,11 @@ def get_homework(
     return homework
 
 
-# =========================
-# UPDATE HOMEWORK
-# =========================
-
 @app.put("/homeworks/{homework_id}", response_model=HomeworkResponse)
 def update_homework(
     homework_id: int,
     homework_data: HomeworkCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -4937,14 +4782,10 @@ def update_homework(
     return homework
 
 
-# =========================
-# DELETE HOMEWORK
-# =========================
-
 @app.delete("/homeworks/{homework_id}")
 def delete_homework(
     homework_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5013,14 +4854,10 @@ def _assessment_teacher_query(query, teacher: Teacher):
     )
 
 
-# =========================
-# CREATE ASSESSMENT
-# =========================
-
 @app.post("/assessments", response_model=AssessmentResponse, status_code=201)
 def create_assessment(
     assessment_data: AssessmentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5113,13 +4950,9 @@ def create_assessment(
     return new_assessment
 
 
-# =========================
-# GET ALL ASSESSMENTS
-# =========================
-
 @app.get("/assessments", response_model=list[AssessmentResponse])
 def get_assessments(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5159,14 +4992,10 @@ def get_assessments(
     return query.order_by(Assessment.scheduled_at.asc()).all()
 
 
-# =========================
-# GET ASSESSMENT BY ID
-# =========================
-
 @app.get("/assessments/{assessment_id}", response_model=AssessmentResponse)
 def get_assessment(
     assessment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5216,15 +5045,11 @@ def get_assessment(
     return assessment
 
 
-# =========================
-# UPDATE ASSESSMENT
-# =========================
-
 @app.put("/assessments/{assessment_id}", response_model=AssessmentResponse)
 def update_assessment(
     assessment_id: int,
     assessment_data: AssessmentCreate,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5315,14 +5140,10 @@ def update_assessment(
     return assessment
 
 
-# =========================
-# DELETE ASSESSMENT
-# =========================
-
 @app.delete("/assessments/{assessment_id}")
 def delete_assessment(
     assessment_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5372,7 +5193,7 @@ def delete_assessment(
 
 @app.get("/calendar")
 def get_calendar_events(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     """
@@ -5408,10 +5229,6 @@ def get_calendar_events(
         visible_class_ids = _homework_class_query(payload, db)
 
     events = []
-
-    # -------------------------
-    # WEEKLY CLASS SCHEDULES
-    # -------------------------
 
     schedule_query = (
         db.query(Schedule, SchoolClass, Subject, Teacher)
@@ -5466,10 +5283,6 @@ def get_calendar_events(
                 if teacher else None
             )
         })
-
-    # -------------------------
-    # HOMEWORK DEADLINES
-    # -------------------------
 
     homework_query = (
         db.query(Homework, SchoolClass, Subject, Teacher)
@@ -5547,10 +5360,6 @@ def get_calendar_events(
             )
         })
 
-    # -------------------------
-    # ASSESSMENTS
-    # -------------------------
-
     assessment_query = (
         db.query(Assessment, SchoolClass, Subject, Teacher)
         .join(SchoolClass, Assessment.class_id == SchoolClass.id)
@@ -5625,8 +5434,6 @@ def get_calendar_events(
             )
         })
 
-    # Dated events first in chronological order.
-    # Weekly schedules have no event_date.
     events.sort(key=lambda event: event["event_date"] or "")
 
     return {"events": events}
@@ -5652,7 +5459,6 @@ def register_school(
             detail="Please complete all required fields."
         )
 
-    # Check existing account email.
     existing_user = db.query(User).filter(
         User.email.ilike(email)
     ).first()
@@ -5673,7 +5479,6 @@ def register_school(
             detail="This email is already used by an establishment."
         )
 
-    # Check existing school name.
     existing_school = db.query(Establishment).filter(
         Establishment.name.ilike(school_name)
     ).first()
@@ -5684,7 +5489,6 @@ def register_school(
             detail="This school is already registered."
         )
 
-    # Prevent duplicate pending requests.
     existing_request = db.query(RegistrationRequest).filter(
         RegistrationRequest.email.ilike(email),
         RegistrationRequest.status == "pending"
@@ -5718,7 +5522,6 @@ def register_school(
             detail="Could not submit this registration request."
         )
 
-    # Notify Super Admin.
     notification_sent = False
     admin_email = os.getenv("SUPER_ADMIN_EMAIL")
 
@@ -5773,7 +5576,7 @@ def register_school(
     response_model=list[RegistrationRequestResponse]
 )
 def get_registration_requests(
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5798,7 +5601,7 @@ def get_registration_requests(
 @app.post("/super-admin/registration-requests/{request_id}/accept")
 def accept_registration_request(
     request_id: int,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -5832,7 +5635,6 @@ def accept_registration_request(
         email = registration.email.strip().lower()
         school_name = registration.establishment_name.strip()
 
-        # Recheck duplicate account email.
         if db.query(User).filter(User.email.ilike(email)).first():
             raise HTTPException(
                 status_code=409,
@@ -5847,7 +5649,6 @@ def accept_registration_request(
                 detail="This email is already used by another establishment."
             )
 
-        # Recheck duplicate school name.
         if db.query(Establishment).filter(
             Establishment.name.ilike(school_name)
         ).first():
@@ -5856,7 +5657,6 @@ def accept_registration_request(
                 detail="This school name is already registered."
             )
 
-        # Create the establishment.
         establishment = Establishment(
             name=school_name,
             address=registration.address,
@@ -5867,7 +5667,6 @@ def accept_registration_request(
         db.add(establishment)
         db.flush()
 
-        # Create an inactive Admin account.
         temporary_password = secrets.token_urlsafe(32)
 
         admin_user = User(
@@ -5882,7 +5681,6 @@ def accept_registration_request(
         db.add(admin_user)
         db.flush()
 
-        # Generate a one-time password setup token.
         raw_token, token_hash = generate_password_setup_token()
 
         setup_token = PasswordSetupToken(
@@ -5920,7 +5718,6 @@ def accept_registration_request(
             detail="Could not accept this registration request."
         )
 
-    # Send the activation email after the database transaction.
     frontend_url = os.getenv("FRONTEND_URL")
 
     if not frontend_url:
@@ -5982,7 +5779,7 @@ def accept_registration_request(
 def reject_registration_request(
     request_id: int,
     data: RegistrationReject,
-    token: str = Depends(security),
+    token: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
     payload = get_authenticated_payload(token, db)
@@ -6034,7 +5831,6 @@ def reject_registration_request(
             detail="Could not reject this registration request."
         )
 
-    # Notify the applicant.
     email_sent = False
     safe_name = html.escape(registration.responsible_full_name)
 
@@ -6110,8 +5906,6 @@ def set_new_password(
 
         expires_at = setup_token.expires_at
 
-        # Some existing databases may return a naive datetime even when
-        # the SQLAlchemy model declares timezone=True. Treat naive values as UTC.
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
 
@@ -6137,7 +5931,6 @@ def set_new_password(
                 detail="This account is already activated."
             )
 
-        # bcrypt supports passwords up to 72 bytes.
         if len(data.new_password.encode("utf-8")) > 72:
             raise HTTPException(
                 status_code=400,
