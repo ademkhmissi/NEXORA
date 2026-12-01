@@ -266,6 +266,14 @@ with engine.begin() as conn:
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS teacher_id INTEGER;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;"))
     conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;"))
+    conn.execute(text("""
+    DO $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='password_hash') THEN
+            UPDATE users SET hashed_password = password_hash WHERE hashed_password IS NULL;
+        END IF;
+    END $$;
+"""))
     
 
 app = FastAPI(
@@ -713,7 +721,7 @@ def login(
 
     if not verify_password(
         login_data.password,
-        user.password_hash
+        user.hashed_password
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -5981,7 +5989,7 @@ def set_new_password(
                 detail="Password must not exceed 72 UTF-8 bytes."
             )
 
-        user.password_hash = hash_password(data.new_password)
+        user.hashed_password = hash_password(data.new_password)
         user.is_active = True
         setup_token.used_at = now
 
