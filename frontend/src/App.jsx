@@ -5,6 +5,26 @@ const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8010";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+const REQUEST_STATUS_LABELS = {
+  pending: "Pending",
+  accepted: "Accepted",
+  rejected: "Rejected",
+};
+
+function getPasswordStrength(password) {
+  if (!password) return "";
+
+  let score = 0;
+  if (password.length >= 8) score += 1;
+  if (password.length >= 12) score += 1;
+  if (/[a-z]/.test(password) && /[A-Z]/.test(password)) score += 1;
+  if (/\d/.test(password)) score += 1;
+  if (/[^A-Za-z0-9]/.test(password)) score += 1;
+
+  if (password.length < 8 || score <= 2) return "Weak";
+  return score === 3 ? "Medium" : "Strong";
+}
+
 const toDateTimeLocal = (value) => {
   if (!value) return "";
   const date = new Date(value);
@@ -73,7 +93,7 @@ function PublicSchoolRegistration() {
 
       setSuccess(true);
       setMessage(
-        "Your registration request has been submitted successfully. Our team will review it and contact you by email."
+        "Your registration request has been sent successfully. It is awaiting validation by the administrator. You will receive an email as soon as a decision is made."
       );
 
       setForm({
@@ -237,14 +257,7 @@ function SetNewPasswordPage() {
   const [message, setMessage] = useState("");
   const [success, setSuccess] = useState(false);
 
-  const strength =
-    password.length >= 12
-      ? "Strong"
-      : password.length >= 8
-      ? "Medium"
-      : password.length > 0
-      ? "Weak"
-      : "";
+  const strength = getPasswordStrength(password);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -292,8 +305,11 @@ function SetNewPasswordPage() {
 
       setSuccess(true);
       setMessage(
-        "Your password has been created and your account is now active."
+        "Your password has been created successfully. You can now log in to NEXORA. Redirecting to the login page..."
       );
+      setTimeout(() => {
+        window.location.href = "/";
+      }, 4000);
     } catch (error) {
       setMessage(error.message || "An error occurred.");
     } finally {
@@ -354,7 +370,20 @@ function SetNewPasswordPage() {
                 maxLength="72"
                 required
               />
-              {strength && <small>Password strength: {strength}</small>}
+              {strength && (
+                <small
+                  style={{
+                    color:
+                      strength === "Strong"
+                        ? "#287d46"
+                        : strength === "Medium"
+                        ? "#c96825"
+                        : "#b42318",
+                  }}
+                >
+                  Password strength: {strength}
+                </small>
+              )}
             </div>
 
             <div className="form-field">
@@ -8288,7 +8317,8 @@ function App() {
                                     : "#c96825",
                               }}
                             >
-                              {request.status}
+                              {REQUEST_STATUS_LABELS[request.status] ||
+                                request.status}
                             </span>
                           </td>
 

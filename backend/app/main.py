@@ -5586,21 +5586,48 @@ def register_school(
         safe_address = html.escape(data.address or "Non renseignée")
         safe_notes = html.escape(data.notes or "Aucune")
 
-        email_content = f"""
-        <div style="font-family:Arial,sans-serif;color:#292929;">
-            <h2 style="color:#e98236;">Nouvelle demande NEXORA</h2>
-            <p>Une nouvelle école souhaite rejoindre NEXORA.</p>
-            <p><strong>École :</strong> {safe_school}</p>
-            <p><strong>Responsable :</strong> {safe_name}</p>
-            <p><strong>Email :</strong> {safe_email}</p>
-            <p><strong>Téléphone :</strong> {safe_phone}</p>
-            <p><strong>Adresse :</strong> {safe_address}</p>
-            <p><strong>Notes :</strong> {safe_notes}</p>
-            <p><strong>Date :</strong> {new_request.created_at}</p>
-            <p>Connectez-vous à votre espace Super Admin
-            pour examiner cette demande.</p>
-        </div>
-        """
+        frontend_base = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+        created_at = new_request.created_at
+        safe_date = html.escape(
+            created_at.strftime("%d/%m/%Y à %H:%M") if created_at else ""
+        )
+
+        def _row(label, value):
+            return (
+                '<tr><td style="padding:6px 12px 6px 0;color:#888888;'
+                f'vertical-align:top;width:120px;">{label}</td>'
+                f'<td style="padding:6px 0;">{value}</td></tr>'
+            )
+
+        notif_body = (
+            "<p>Une nouvelle école souhaite rejoindre NEXORA.</p>"
+            '<table role="presentation" cellpadding="0" cellspacing="0" '
+            'style="width:100%;font-size:14px;">'
+            + _row("École", f"<strong>{safe_school}</strong>")
+            + _row("Responsable", safe_name)
+            + _row("Email", safe_email)
+            + _row("Téléphone", safe_phone)
+            + _row("Adresse", safe_address)
+            + _row("Notes", safe_notes)
+            + _row("Date", safe_date)
+            + "</table>"
+        )
+
+        if frontend_base:
+            notif_body += email_button(
+                frontend_base,
+                "Voir les demandes d'inscription"
+            )
+        else:
+            notif_body += (
+                "<p>Connectez-vous à votre espace Super Admin "
+                "pour examiner cette demande.</p>"
+            )
+
+        email_content = email_layout(
+            "Nouvelle demande d'inscription",
+            notif_body
+        )
 
         try:
             send_email(
@@ -5648,26 +5675,90 @@ def get_registration_requests(
     )
 
 
-def build_activation_email(full_name: str, setup_url: str) -> str:
-    safe_name = html.escape(full_name)
+def email_layout(title: str, body_html: str) -> str:
+    """Responsive NEXORA email wrapper (table layout, 600px max width)."""
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+</head>
+<body style="margin:0;padding:0;background:#f6f1ec;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"
+       style="background:#f6f1ec;padding:24px 12px;">
+  <tr>
+    <td align="center">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0"
+             style="max-width:600px;background:#ffffff;border-radius:12px;
+             overflow:hidden;font-family:Arial,Helvetica,sans-serif;color:#292929;">
+        <tr>
+          <td style="background:#e98236;padding:20px 28px;color:#ffffff;
+              font-size:22px;font-weight:bold;letter-spacing:1px;">
+            NEXORA
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:28px;font-size:15px;line-height:1.6;">
+            <h2 style="margin:0 0 16px;color:#e98236;font-size:20px;">
+              {html.escape(title)}
+            </h2>
+            {body_html}
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:16px 28px;background:#faf7f4;color:#888888;
+              font-size:12px;">
+            Cet email a été envoyé automatiquement par NEXORA.
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
+</body>
+</html>"""
 
-    return f"""
-    <div style="font-family:Arial,sans-serif;color:#292929;">
-        <h2 style="color:#e98236;">Bienvenue chez NEXORA</h2>
-        <p>Bonjour {safe_name},</p>
-        <p>Votre demande d'inscription a été acceptée.</p>
-        <p>Pour activer votre compte administrateur,
-        veuillez définir votre mot de passe avec le lien ci-dessous.</p>
-        <p>
-            <a href="{html.escape(setup_url, quote=True)}"
-               style="background:#e98236;color:white;padding:12px 20px;
-               text-decoration:none;border-radius:6px;">
-               Définir mon mot de passe
-            </a>
-        </p>
-        <p>Ce lien expire dans 30 minutes et ne peut être utilisé qu'une fois.</p>
-    </div>
-    """
+
+def email_button(url: str, label: str) -> str:
+    return (
+        '<p style="margin:24px 0;">'
+        f'<a href="{html.escape(url, quote=True)}" '
+        'style="display:inline-block;background:#e98236;color:#ffffff;'
+        'padding:12px 22px;text-decoration:none;border-radius:6px;'
+        f'font-weight:bold;">{html.escape(label)}</a></p>'
+    )
+
+
+def build_activation_email(
+    full_name: str,
+    setup_url: str,
+    school_name: str = ""
+) -> str:
+    safe_name = html.escape(full_name)
+    safe_school = html.escape(school_name)
+    school_html = (
+        f" pour l'établissement <strong>{safe_school}</strong>"
+        if school_name else ""
+    )
+
+    body = f"""
+            <p>Bonjour {safe_name},</p>
+            <p><strong>Félicitations !</strong> Votre demande d'inscription{school_html}
+            a été acceptée.</p>
+            <p>Votre compte administrateur a été créé. Pour l'activer,
+            définissez votre mot de passe avec le bouton ci-dessous.</p>
+            {email_button(setup_url, "Définir mon mot de passe")}
+            <p style="font-size:13px;color:#666666;">
+              Ce lien expire dans 30 minutes et ne peut être utilisé qu'une fois.
+            </p>
+            <p style="font-size:12px;color:#888888;">
+              Si le bouton ne fonctionne pas, copiez ce lien dans votre
+              navigateur :<br>
+              <span style="word-break:break-all;">{html.escape(setup_url)}</span>
+            </p>"""
+
+    return email_layout("Votre inscription est acceptée", body)
 
 
 # ============================================================
@@ -5809,12 +5900,16 @@ def accept_registration_request(
         f"?token={raw_token}"
     )
 
-    email_content = build_activation_email(admin_user.full_name, setup_url)
+    email_content = build_activation_email(
+        admin_user.full_name,
+        setup_url,
+        establishment.name
+    )
 
     try:
         send_email(
             to=email,
-            subject="Votre inscription NEXORA est acceptée",
+            subject="Votre inscription à NEXORA a été acceptée !",
             html_content=email_content
         )
         email_sent = True
@@ -5902,16 +5997,15 @@ def reject_registration_request(
             + "</p>"
         )
 
-    email_content = f"""
-    <div style="font-family:Arial,sans-serif;color:#292929;">
-        <h2 style="color:#e98236;">Demande NEXORA</h2>
-        <p>Bonjour {safe_name},</p>
-        <p>Après examen, votre demande d'inscription
-        n'a malheureusement pas été acceptée.</p>
-        {reason_html}
-        <p>Merci pour votre intérêt envers NEXORA.</p>
-    </div>
-    """
+    email_content = email_layout(
+        "Votre demande d'inscription",
+        f"""
+            <p>Bonjour {safe_name},</p>
+            <p>Après examen, votre demande d'inscription
+            n'a malheureusement pas été acceptée.</p>
+            {reason_html}
+            <p>Merci pour votre intérêt envers NEXORA.</p>"""
+    )
 
     try:
         send_email(
@@ -6045,7 +6139,8 @@ def resend_activation_email(
             subject="Votre lien d'activation NEXORA",
             html_content=build_activation_email(
                 admin_user.full_name,
-                setup_url
+                setup_url,
+                registration.establishment_name
             )
         )
         email_sent = True
