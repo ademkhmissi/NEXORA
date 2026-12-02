@@ -3977,7 +3977,9 @@ function App() {
                         <label>Birth Date</label>
                         <input
                           name="birth_date"
-                          type="date"
+                          type="date" 
+                          min="1900-01-01" 
+                          max="9999-12-31"
                           value={studentForm.birth_date}
                           onChange={handleStudentChange}
                         />
@@ -4945,6 +4947,8 @@ function App() {
                         <input
                           name="exam_date"
                           type="date"
+                           min="2026-01-01"
+                           max="2027-12-31" 
                           value={gradeForm.exam_date}
                           onChange={handleGradeChange}
                         />
@@ -5176,7 +5180,9 @@ function App() {
 
                   <label>Date</label>
                   <input
-                    type="date"
+                    type="date" 
+                    min="2026-01-01" 
+                    max="2027-12-31"
                     name="attendance_date"
                     value={attendanceForm.attendance_date}
                     onChange={handleAttendanceChange}
@@ -7243,7 +7249,9 @@ function App() {
                     <div>
                       <label>Payment Date</label>
                       <input
-                        type="date"
+                        type="date" 
+                        min="2026-01-01"
+                        max="2027-12-31"
                         value={paymentForm.payment_date}
                         onChange={(e) =>
                           setPaymentForm({
