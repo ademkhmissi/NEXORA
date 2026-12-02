@@ -13,7 +13,17 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from . import models
 
-SECRET_KEY = os.getenv("SECRET_KEY", "nexora-super-secret-key-change-in-production")
+_INSECURE_DEFAULT_KEY = "nexora-super-secret-key-change-in-production"
+SECRET_KEY = os.getenv("SECRET_KEY")
+
+if os.getenv("RENDER"):  # Render sets this variable automatically
+    if not SECRET_KEY or SECRET_KEY == _INSECURE_DEFAULT_KEY:
+        raise RuntimeError(
+            "SECRET_KEY must be set to a long random value in production."
+        )
+elif not SECRET_KEY:
+    SECRET_KEY = _INSECURE_DEFAULT_KEY
+    print("WARNING: SECRET_KEY is not set, using an insecure development key.")
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
 

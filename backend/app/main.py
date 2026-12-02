@@ -266,13 +266,18 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
+allowed_origins = [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "https://nexora-khaki-eight.vercel.app",
+]
+_frontend_origin = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+if _frontend_origin and _frontend_origin not in allowed_origins:
+    allowed_origins.append(_frontend_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "https://nexora-khaki-eight.vercel.app",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
