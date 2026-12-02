@@ -1996,6 +1996,46 @@ function App() {
     }
   };
 
+  const handleResendActivation = async (requestId) => {
+    const confirmed = window.confirm(
+      "Send a new activation email to this school's administrator? Any previous link will stop working."
+    );
+
+    if (!confirmed) return;
+
+    try {
+      const token = localStorage.getItem("nexora_token");
+
+      const response = await fetch(
+        `${API_URL}/super-admin/registration-requests/${requestId}/resend-activation`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "Could not resend the activation email."
+        );
+      }
+
+      window.alert(
+        data.email_sent
+          ? "New activation email sent."
+          : "A new link was created, but the email was not sent. Check the Brevo settings."
+      );
+    } catch (error) {
+      window.alert(error.message);
+    }
+  };
+
   const handleRejectRegistration = async () => {
     if (!selectedRequestId) return;
 
@@ -8288,9 +8328,39 @@ function App() {
                                 </button>
                               </div>
                             ) : (
-                              <span style={{ color: "#888", fontSize: "12px" }}>
-                                Reviewed
-                              </span>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  gap: "8px",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span
+                                  style={{ color: "#888", fontSize: "12px" }}
+                                >
+                                  Reviewed
+                                </span>
+
+                                {request.status === "accepted" && (
+                                  <button
+                                    onClick={() =>
+                                      handleResendActivation(request.id)
+                                    }
+                                    style={{
+                                      padding: "6px 10px",
+                                      border: "1px solid #e4772e",
+                                      color: "#c96825",
+                                      background: "#fff",
+                                      borderRadius: "8px",
+                                      cursor: "pointer",
+                                      fontSize: "12px",
+                                    }}
+                                  >
+                                    Resend activation email
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </td>
                         </tr>

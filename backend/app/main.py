@@ -5609,7 +5609,8 @@ def register_school(
                 html_content=email_content
             )
             notification_sent = True
-        except Exception:
+        except Exception as e:
+            print("EMAIL ERROR (new request notification):", repr(e))
             notification_sent = False
 
     return {
@@ -5645,6 +5646,28 @@ def get_registration_requests(
         .order_by(RegistrationRequest.created_at.desc())
         .all()
     )
+
+
+def build_activation_email(full_name: str, setup_url: str) -> str:
+    safe_name = html.escape(full_name)
+
+    return f"""
+    <div style="font-family:Arial,sans-serif;color:#292929;">
+        <h2 style="color:#e98236;">Bienvenue chez NEXORA</h2>
+        <p>Bonjour {safe_name},</p>
+        <p>Votre demande d'inscription a été acceptée.</p>
+        <p>Pour activer votre compte administrateur,
+        veuillez définir votre mot de passe avec le lien ci-dessous.</p>
+        <p>
+            <a href="{html.escape(setup_url, quote=True)}"
+               style="background:#e98236;color:white;padding:12px 20px;
+               text-decoration:none;border-radius:6px;">
+               Définir mon mot de passe
+            </a>
+        </p>
+        <p>Ce lien expire dans 30 minutes et ne peut être utilisé qu'une fois.</p>
+    </div>
+    """
 
 
 # ============================================================
@@ -5786,25 +5809,7 @@ def accept_registration_request(
         f"?token={raw_token}"
     )
 
-    safe_name = html.escape(admin_user.full_name)
-
-    email_content = f"""
-    <div style="font-family:Arial,sans-serif;color:#292929;">
-        <h2 style="color:#e98236;">Bienvenue chez NEXORA</h2>
-        <p>Bonjour {safe_name},</p>
-        <p>Votre demande d'inscription a été acceptée.</p>
-        <p>Pour activer votre compte administrateur,
-        veuillez définir votre mot de passe avec le lien ci-dessous.</p>
-        <p>
-            <a href="{html.escape(setup_url, quote=True)}"
-               style="background:#e98236;color:white;padding:12px 20px;
-               text-decoration:none;border-radius:6px;">
-               Définir mon mot de passe
-            </a>
-        </p>
-        <p>Ce lien expire dans 30 minutes et ne peut être utilisé qu'une fois.</p>
-    </div>
-    """
+    email_content = build_activation_email(admin_user.full_name, setup_url)
 
     try:
         send_email(
@@ -5915,12 +5920,141 @@ def reject_registration_request(
             html_content=email_content
         )
         email_sent = True
-    except Exception:
+    except Exception as e:
+        print("EMAIL ERROR (reject):", repr(e))
         email_sent = False
 
     return {
         "message": "Registration request rejected.",
         "status": registration.status,
+        "email_sent": email_sent
+    }
+
+
+# ============================================================
+# SUPER ADMIN - RESEND ACTIVATION EMAIL
+# ============================================================
+
+@app.post("/super-admin/registration-requests/{request_id}/resend-activation")
+def resend_activation_email(
+    request_id: int,
+    token: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+):
+    payload = get_authenticated_payload(token, db)
+
+    if payload.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Only Super Admin can resend activation emails."
+        )
+
+    frontend_url = os.getenv("FRONTEND_URL")
+
+    if not frontend_url:
+        raise HTTPException(
+            status_code=500,
+            detail="FRONTEND_URL is not configured on the server."
+        )
+
+    try:
+        registration = (
+            db.query(RegistrationRequest)
+            .filter(RegistrationRequest.id == request_id)
+            .with_for_update()
+            .first()
+        )
+
+        if registration is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Registration request not found."
+            )
+
+        if registration.status != "accepted":
+            raise HTTPException(
+                status_code=409,
+                detail="Only accepted requests can receive an activation email."
+            )
+
+        admin_user = (
+            db.query(User)
+            .filter(
+                User.establishment_id == registration.establishment_id,
+                User.role == "admin",
+                User.email.ilike(registration.email.strip())
+            )
+            .first()
+        )
+
+        if admin_user is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Administrator account not found for this request."
+            )
+
+        if admin_user.is_active:
+            raise HTTPException(
+                status_code=409,
+                detail="This account is already activated."
+            )
+
+        now = datetime.now(timezone.utc)
+
+        # Only the newest link should work
+        (
+            db.query(PasswordSetupToken)
+            .filter(
+                PasswordSetupToken.user_id == admin_user.id,
+                PasswordSetupToken.used_at.is_(None)
+            )
+            .update({"used_at": now}, synchronize_session=False)
+        )
+
+        raw_token, token_hash = generate_password_setup_token()
+
+        db.add(
+            PasswordSetupToken(
+                user_id=admin_user.id,
+                token_hash=token_hash,
+                expires_at=now + timedelta(minutes=30)
+            )
+        )
+
+        db.commit()
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create a new activation link."
+        )
+
+    setup_url = (
+        f"{frontend_url.rstrip('/')}/set-new-password"
+        f"?token={raw_token}"
+    )
+
+    try:
+        send_email(
+            to=admin_user.email,
+            subject="Votre lien d'activation NEXORA",
+            html_content=build_activation_email(
+                admin_user.full_name,
+                setup_url
+            )
+        )
+        email_sent = True
+    except Exception as e:
+        print("EMAIL ERROR (resend activation):", repr(e))
+        email_sent = False
+
+    return {
+        "message": "A new activation link was created.",
         "email_sent": email_sent
     }
 
