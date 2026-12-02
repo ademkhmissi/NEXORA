@@ -23,7 +23,7 @@ def send_email(to: str, subject: str, html_content: str):
     if not api_key:
         raise RuntimeError("BREVO_API_KEY is not configured.")
     if not sender_email:
-        raise RuntimeError("EMAILS_FROM_EMAIL is not configured.")
+        raise RuntimeError("EMAILS_FROM_EMAILS is not configured.")
 
     payload = {
         "sender": {"name": sender_name, "email": sender_email},
