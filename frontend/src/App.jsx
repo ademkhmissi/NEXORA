@@ -3,6 +3,8 @@ import "./App.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8010";
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
 const toDateTimeLocal = (value) => {
   if (!value) return "";
   const date = new Date(value);
@@ -747,6 +749,7 @@ function App() {
   const [usersMessage, setUsersMessage] = useState("");
   const [parentsMessage, setParentsMessage] = useState("");
   const [editingUserId, setEditingUserId] = useState(null);
+  const [showUserPassword, setShowUserPassword] = useState(false);
   const [editingParentId, setEditingParentId] = useState(null);
   const [userForm, setUserForm] = useState({
     establishment_id: String(currentUser?.establishment_id ?? ""),
@@ -842,9 +845,19 @@ function App() {
       setUsersMessage("Select the teacher record linked to this account.");
       return;
     }
-    if (!editingUserId && !userForm.password) {
-      setUsersMessage("Password is required for a new account.");
+    if (!EMAIL_REGEX.test(payload.email)) {
+      setUsersMessage("Please enter a valid email address.");
       return;
+    }
+    if (!editingUserId) {
+      if (!userForm.password) {
+        setUsersMessage("Password is required for a new account.");
+        return;
+      }
+      if (userForm.password.length < 8) {
+        setUsersMessage("Password must contain at least 8 characters.");
+        return;
+      }
     }
 
     try {
@@ -869,6 +882,7 @@ function App() {
           : "User created successfully."
       );
       setEditingUserId(null);
+      setShowUserPassword(false);
       setUserForm({
         establishment_id: String(currentUser?.establishment_id ?? ""),
         full_name: "",
@@ -5643,6 +5657,25 @@ function App() {
                         return;
                       }
 
+                      const chosenClass = classes.find(
+                        (c) => Number(c.id) === Number(homeworkForm.class_id)
+                      );
+                      const chosenSubject = subjects.find(
+                        (sub) =>
+                          Number(sub.id) === Number(homeworkForm.subject_id)
+                      );
+                      if (
+                        !chosenClass ||
+                        !chosenSubject ||
+                        Number(chosenClass.establishment_id) !==
+                          Number(chosenSubject.establishment_id)
+                      ) {
+                        setHomeworkMessage(
+                          "The selected class and subject must belong to the same establishment."
+                        );
+                        return;
+                      }
+
                       setSavingHomework(true);
                       setHomeworkMessage("");
 
@@ -7413,16 +7446,47 @@ function App() {
                   {!editingUserId && (
                     <div className="profile-field">
                       <label>Initial Password *</label>
-                      <input
-                        type="password"
-                        required
-                        minLength="8"
-                        maxLength="72"
-                        value={userForm.password}
-                        onChange={(e) =>
-                          setUserForm({ ...userForm, password: e.target.value })
-                        }
-                      />
+                      <div style={{ position: "relative" }}>
+                        <input
+                          type={showUserPassword ? "text" : "password"}
+                          required
+                          minLength="8"
+                          maxLength="72"
+                          autoComplete="new-password"
+                          style={{ width: "100%", paddingRight: "44px" }}
+                          value={userForm.password}
+                          onChange={(e) =>
+                            setUserForm({
+                              ...userForm,
+                              password: e.target.value,
+                            })
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowUserPassword((v) => !v)}
+                          aria-label={
+                            showUserPassword ? "Hide password" : "Show password"
+                          }
+                          title={
+                            showUserPassword ? "Hide password" : "Show password"
+                          }
+                          style={{
+                            position: "absolute",
+                            right: "8px",
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            background: "transparent",
+                            border: "none",
+                            cursor: "pointer",
+                            fontSize: "18px",
+                            lineHeight: 1,
+                            padding: "4px",
+                          }}
+                        >
+                          {showUserPassword ? "🙈" : "👁️"}
+                        </button>
+                      </div>
                     </div>
                   )}
                   <div className="profile-field">
@@ -7452,6 +7516,7 @@ function App() {
                       <label>Parent Record *</label>
                       <select
                         required
+                        disabled={!userForm.establishment_id}
                         value={userForm.parent_id}
                         onChange={(e) =>
                           setUserForm({
@@ -7460,15 +7525,16 @@ function App() {
                           })
                         }
                       >
-                        <option value="">Select parent</option>
+                        <option value="">
+                          {userForm.establishment_id
+                            ? "Select parent"
+                            : "Select an establishment first"}
+                        </option>
                         {parents
                           .filter(
                             (p) =>
                               Number(p.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
+                              Number(userForm.establishment_id)
                           )
                           .map((p) => (
                             <option key={p.id} value={p.id}>
@@ -7483,6 +7549,7 @@ function App() {
                       <label>Student Record *</label>
                       <select
                         required
+                        disabled={!userForm.establishment_id}
                         value={userForm.student_id}
                         onChange={(e) =>
                           setUserForm({
@@ -7491,15 +7558,16 @@ function App() {
                           })
                         }
                       >
-                        <option value="">Select student</option>
+                        <option value="">
+                          {userForm.establishment_id
+                            ? "Select student"
+                            : "Select an establishment first"}
+                        </option>
                         {students
                           .filter(
                             (s) =>
                               Number(s.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
+                              Number(userForm.establishment_id)
                           )
                           .map((s) => (
                             <option key={s.id} value={s.id}>
@@ -7514,6 +7582,7 @@ function App() {
                       <label>Teacher Record *</label>
                       <select
                         required
+                        disabled={!userForm.establishment_id}
                         value={userForm.teacher_id}
                         onChange={(e) =>
                           setUserForm({
@@ -7522,15 +7591,16 @@ function App() {
                           })
                         }
                       >
-                        <option value="">Select teacher</option>
+                        <option value="">
+                          {userForm.establishment_id
+                            ? "Select teacher"
+                            : "Select an establishment first"}
+                        </option>
                         {teachers
                           .filter(
                             (t) =>
                               Number(t.establishment_id) ===
-                              Number(
-                                userForm.establishment_id ||
-                                  currentUser?.establishment_id
-                              )
+                              Number(userForm.establishment_id)
                           )
                           .map((t) => (
                             <option key={t.id} value={t.id}>
